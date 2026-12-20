@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright (C) 2026 Dennis Walter Godowsky -->
+<component type="desktop-application">
+  <id>io.github.the_cate_tech.PhosphorReact</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Phosphor React</name>
+  <summary>Hop-on split-screen recorder for demo and reaction videos</summary>
+  <developer id="io.github.the_cate_tech">
+    <name>Dennis Walter Godowsky</name>
+  </developer>
+  <description>
+    <p>Record yourself on camera next to slides, documents, websites, demos or a
+    video you are reacting to. Four fixed 1080p layouts switch with one click,
+    even mid-recording. Anamorphic lenses are desqueezed from saved lens
+    profiles. Audio is taken from Phosphor Mic when it runs, and a test take
+    plays straight back with clap-based sync.</p>
+    <p>Everything stays on your computer: no accounts, no telemetry, no network code.</p>
+  </description>
+  <launchable type="desktop-id">io.github.the_cate_tech.PhosphorReact.desktop</launchable>
+  <url type="homepage">https://github.com/The-Cate-Tech/phosphor-react</url>
+  <url type="bugtracker">https://github.com/The-Cate-Tech/phosphor-react/issues</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-20"/>
+  </releases>
+</component>

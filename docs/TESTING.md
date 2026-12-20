@@ -1,0 +1,70 @@
+# Testing
+
+## Automatic (no devices, no network)
+
+```bash
+cargo test --locked                                    # layout + clap maths
+unshare -rn ./target/release/phosphor-react --selftest # encoders, synthetic recording, MP4 remux
+unshare -rn ./target/release/phosphor-react --engine-test   # real graph with test sources
+./target/release/phosphor-react --layout-shots /tmp/shots   # look at the four layouts
+```
+
+`unshare -rn` runs without a network, so passing proves no feature reaches out.
+
+`--engine-test` covers: preview frames, a recording with four live layout
+switches, Stop (EOS drain), MP4 and MOV remux, a test take, clap analysis and
+playback.
+
+Known in the build container (2 CPU cores): the software compositor runs behind
+real time, so recordings come out short and layout changes appear late. That's
+the container, not the app; check timing on real hardware (below).
+
+## Manual, on Petra (Rocky 10, GNOME and KDE)
+
+### Sources
+- [ ] Capture card appears in Camera; unplug → disappears, replug → returns
+- [ ] USB webcam appears and shows; mirror switch flips it live
+- [ ] Screen picker opens (GNOME and KDE); pick a monitor; pick a window
+- [ ] Second launch: Choose… restores the same screen without asking (if the desktop allows)
+- [ ] Show mouse pointer on/off works after re-picking
+
+### Lenses (S5II over HDMI)
+- [ ] Spherical lens: face framed and not stretched in all four layouts
+- [ ] Each Sirui profile: round objects look round in Cam layout
+- [ ] S35 lens on full frame, camera NOT in APS-C mode: "S35 on full frame" removes the vignette
+- [ ] Camera in APS-C crop mode: "Full-frame lens" setting looks right (no double crop)
+- [ ] Find out whether the S5II sends a squeezed or desqueezed picture over HDMI; note it here: ______
+- [ ] Odd factor (e.g. 1.55) can be set; snap points snap
+
+### Audio
+- [ ] Phosphor Mic running → picked automatically and labelled "(cleaned)"
+- [ ] Phosphor Mic not running → raw mic picked, ready light says so
+- [ ] Desktop audio meter moves with a YouTube video
+- [ ] Loud clap → ready light shows clipping for 3 s
+- [ ] Separate tracks → two audio tracks in the file (check in Resolve)
+
+### Test take
+- [ ] Test records 10 s, plays back with sound, deletes the file
+- [ ] Clap → sync dialog with a plausible number (expect 30–120 ms camera lag)
+- [ ] Apply → offset saved; next test take lips match
+
+### Recording
+- [ ] Each codec/encoder: H.264 NVENC, H.264 x264, AV1 NVENC, AV1 SVT
+- [ ] Status bar shows the right encoder, encode fps ≈ frame rate, 0 dropped
+- [ ] 30 and 60 fps
+- [ ] Layout switches mid-recording are clean (no stretched frames)
+- [ ] Stop → file saves within a second or two; toast "Saved …" with Play
+- [ ] Kill the app mid-recording → the MKV still plays up to the kill
+- [ ] MOV master on → .mov appears, .mkv removed
+- [ ] Also make MP4 on → .mp4 plays on the phone (GrapheneOS) and in Firefox
+- [ ] **Resolve Studio imports the MKV (H.264 and AV1) with audio.** If not, MOV master becomes the default (DECISIONS #10).
+- [ ] 30-minute recording: no drift between voice and lips at the end
+
+### Window
+- [ ] Mini mode hides preview and sidebar; Stop still works
+- [ ] Ctrl+R, Ctrl+T, Alt+1…4
+- [ ] Diagnostics lists encoders correctly; Copy works
+- [ ] Icon shows in the app grid, the dock and for the AppImage file itself
+
+### Offline proof
+- [ ] With the network unplugged, everything above works

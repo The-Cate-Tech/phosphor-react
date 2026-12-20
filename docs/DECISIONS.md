@@ -1,0 +1,175 @@
+# Decisions
+
+Numbered, with the reason for each. New decisions go at the end; a reversed
+decision is marked, not deleted.
+
+### 1. What this app is (and isn't)
+
+A hop-on recorder for one popular kind of video: a person on camera next to
+what they're showing (slides, documents, websites, demos) or reacting to. It is
+**not** an OBS replacement: no scenes, no sources tree, no overlays, no
+transitions, no plugins. Phosphor Film already records a capture card for
+real editing work; React is the quick personal tool.
+*Why:* every option you add to a recorder is a place to get stuck before you
+hit Record.
+
+### 2. Rocky Linux / RHEL 10+ only
+
+The only target. GNOME and KDE on Wayland both work, because screen capture goes
+through xdg-desktop-portal, which both desktops implement.
+*Why:* Dennis's call for this app: it's personal-first and niche, so it ships
+for the platform it's used on. (This overrides the suite default of six
+package formats, see #12.)
+
+### 3. Fixed 1920×1080 canvas, four fixed layouts, no slider
+
+| Layout | Camera | Screen |
+|---|---|---|
+| React | left 480 px (a quarter) | right 1440 px, letterboxed |
+| Demo | 480×270 box, bottom-right corner | full frame, letterboxed |
+| Cam | full frame | hidden |
+| Split | left 960 px | right 960 px, letterboxed |
+
+One click (or Alt+1…4) switches, including mid-recording.
+*Why:* a size slider creates the fiddling the app exists to remove, and every
+in-between position needs its own crop maths. Four pixel-exact presets cover
+reaction, demo, talking-head and vertical-video-reaction work.
+*Rejected:* Gemini's ratio list (50/50, 40/60, 35/65, 30/70), swap button,
+vertical stack, per-pane Fill/Fit/Pan.
+
+### 4. The screen is letterboxed, never cropped
+
+In React layout the screen area is 1440×1080 (4:3), so a 16:9 screen shows at
+1440×810 with dark bars above and below.
+*Why:* Dennis chose letterbox: cropping would cut the edges of slides and
+browser UI, which is exactly what you're showing.
+
+### 5. Camera is always cropped to fill its box; desqueeze by cropping
+
+The camera fills its box (centre crop). Anamorphic desqueeze is done without a
+separate stretch: React crops the *squeezed* frame to the region that, once
+stretched by the squeeze factor, has the box's exact shape, and the compositor
+scales that region into the box. The scaling *is* the desqueeze.
+*Why:* one scale instead of two (sharper, cheaper), and it works for any
+squeeze factor, box shape and sensor crop with the same few lines
+(`layout::camera_crop`, unit-tested).
+
+### 6. No codec is bundled or downloaded
+
+H.264 uses whatever encoder the system has, in this order: NVENC → VA-API →
+x264 → OpenH264. AV1: NVENC → VA-API → SVT-AV1 → rav1e → aom. If none is
+found, Diagnostics shows the exact `dnf` line and why it isn't included.
+*Why:* Dennis's rule: no fetching proprietary or patent-encumbered codecs. NVENC
+lives in the NVIDIA driver he already runs, so using it fetches nothing. A GPL
+AppImage with x264 inside would make this project the distributor of patented
+codec code.
+
+### 7. H.264 is the default codec; AV1 ships too
+
+Codec is a two-item dropdown. The status bar names the encoder actually used
+("AV1 · SVT (CPU)"), shows encode fps, dropped frames, CPU and GPU load, and
+file names carry codec, encoder and quality
+(`React_2026-12-20_16-05-10_AV1-SVT_Balanced.mkv`).
+*Why:* Dennis wants H.264 for compatibility and AV1 to compare performance; the
+readouts make that comparison honest without a separate benchmark mode.
+
+### 8. Quality presets, not bitrates
+
+Compact / Balanced / High = 6 / 10 / 18 Mbit/s for H.264 and 4 / 7 / 12 for
+AV1 at 30 fps; 60 fps gets 1.5×. Frame rate is 30 or 60.
+*Why:* plain words instead of numbers. 24 fps (from Gemini's notes) was dropped:
+screen scrolling judders at 24.
+
+### 9. Record to MKV, rebuild the graph on Record/Stop
+
+While recording, the file is Matroska (crash-safe: readable up to the last
+written cluster after a crash or power loss). Starting or stopping a
+recording rebuilds the GStreamer graph (a short preview blink). Stop sends EOS
+only into the encoder and the audio tracks, so the encoder drains its
+look-ahead and every stream stops at the same moment.
+*Why:* hot-plugging a muxer branch into a running live graph is the most common
+source of corrupted recordings; a rebuild is boring and reliable.
+*Rejected:* fragmented MP4 while recording (Gemini): more moving parts for the
+same crash safety.
+
+### 10. MKV + PCM is the master; MP4 and MOV are optional lossless remuxes
+
+Audio is PCM (48 kHz, 24-bit) baked into the same file as the video. Options:
+"MOV master" (remux to .mov, PCM untouched, MKV removed after success) and
+"Also make MP4" (remux the video, Opus audio, faststart) for phones and
+browsers. Video is never re-encoded.
+*Why:* DaVinci Resolve on Linux can't decode AAC, and AAC encoders also have to
+be fetched on EL10. PCM costs about 1 GB an hour, and nothing gets encoded
+twice. YouTube takes MKV directly.
+*Open:* confirm on Petra that Resolve Studio imports the MKV (and AV1 in it).
+If not, turn on MOV master.
+
+### 11. Audio comes from Phosphor Mic
+
+React does no audio processing. It lists Phosphor Mic's virtual source
+(`node.name = phosphor_mic`) first and picks it automatically when it's
+running, falling back to the raw mic. Desktop audio is the default sink's
+monitor. Default: one mixed track; "Separate audio tracks" keeps voice and
+desktop apart for an editor. A "Tune" button opens Phosphor Mic.
+*Why:* Phosphor Mic already publishes a cleaned mic that any app can select;
+duplicating noise suppression here (Gemini's RNNoise toggle) would fight it.
+
+### 12. Packages: AppImage and tarball only
+
+The AppImage is built **on Rocky 10** and carries only the app (binary, icon,
+desktop file, metainfo); GTK 4, libadwaita and GStreamer come from the system.
+The tarball installs the same files into `~/.local` (or a prefix).
+*Why:* Dennis chose AppImage + tarball for this app. GStreamer must not be
+bundled: its codec plugins (NVENC, x264, VA-API) live on the host and must
+match the host's GStreamer. Since EL10 is the only target, its stock GTK 4.16 /
+libadwaita 1.6 / GStreamer 1.24 are guaranteed.
+
+### 13. Test take with instant playback and clap sync
+
+"Test" records 10 seconds, plays it straight back in the preview (you hear
+exactly what will be saved, including Phosphor Mic), then deletes it. If you
+clap once on camera, React estimates the camera's lag behind the mic from the
+audio spike and the moment your hands stop, and offers to set the A/V offset.
+*Why:* capture cards add 50–100 ms of video lag, more than Phosphor Mic's
+~40 ms audio delay, so the voice usually lands before the lips. A one-time
+calibration is simpler than a slider you have to guess with.
+
+### 14. Ready light
+
+Before Record turns green, React checks: camera has signal, a screen is picked
+(unless in Cam layout), the mic is Phosphor Mic, no clipping in the last 3 s,
+an encoder exists, and at least 2 GB is free. Problems are shown in plain
+words over the preview. Recording isn't blocked except when no encoder exists.
+
+### 15. Things Wayland doesn't allow, so the app doesn't pretend
+
+No "always on top" and no docking to a corner (Wayland apps can't place their
+own windows; use the window menu's "Always on Top" on GNOME/KDE). No global
+hotkeys in v0.1 (GNOME 47 on EL10 lacks the GlobalShortcuts portal). Mini mode
+shrinks the window to the controls instead. Shortcuts work while React has
+focus: Ctrl+R record/stop, Ctrl+T test, Alt+1…4 layouts.
+
+### 16. Layout switches never show a wrongly stretched camera (best effort)
+
+Changing layout can change the camera crop, which changes the frame size. The
+camera box moves when frames of the new size reach the compositor, or after
+200 ms at most.
+*Why:* moving the box first would draw a few old-size frames stretched into
+the new box. The 200 ms cap keeps a busy machine from leaving the box behind.
+
+### 17. One canvas background colour
+
+The canvas behind letterboxing is the suite's status-bar black (`#0b0d10`).
+
+### 18. Test sources for CI
+
+`PHOSPHOR_REACT_FAKE_SOURCES=1` swaps the camera, screen and audio for test
+patterns. `--selftest` (encoders + remux) and `--engine-test` (the real
+graph: preview, recording with live layout switches, test take, playback,
+remuxes) run with no devices and no network, so CI can prove both.
+
+### 19. Not in v0.1
+
+Streaming (AV1 streaming was discussed; recording comes first), pause/resume,
+global hotkeys, the Phosphor bus / local-model hooks, a GPU (GL) compositor,
+look picker. Listed in the README roadmap.

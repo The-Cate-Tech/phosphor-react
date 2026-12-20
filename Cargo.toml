@@ -1,0 +1,33 @@
+[package]
+name = "phosphor-react"
+version = "0.1.0"
+edition = "2021"
+authors = ["Dennis Walter Godowsky"]
+license = "GPL-3.0-or-later"
+description = "Hop-on split-screen recorder for demo and reaction videos: camera + desktop, fixed 1080p layouts, anamorphic desqueeze."
+repository = "https://github.com/The-Cate-Tech/phosphor-react"
+readme = "README.md"
+rust-version = "1.92"
+
+[dependencies]
+# GUI (GTK 4.14 / libadwaita 1.5 floor, per the suite rules)
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+# Capture, compositing, encoding, muxing
+gst = { package = "gstreamer", version = "0.25" }
+gst-app = { package = "gstreamer-app", version = "0.25" }
+gst-video = { package = "gstreamer-video", version = "0.25" }
+# Screen picker (xdg-desktop-portal ScreenCast)
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"] }
+# Settings
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+dirs = "6"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

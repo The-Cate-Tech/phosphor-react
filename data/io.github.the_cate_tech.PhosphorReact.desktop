@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Phosphor React
+GenericName=Split-Screen Recorder
+Comment=Record yourself next to slides, websites, demos or videos you react to
+Exec=phosphor-react
+Icon=io.github.the_cate_tech.PhosphorReact
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=record;recorder;screen;camera;webcam;capture card;reaction;demo;split;anamorphic;
+StartupNotify=true
+SingleMainWindow=true
+StartupWMClass=io.github.the_cate_tech.PhosphorReact

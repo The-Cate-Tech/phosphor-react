@@ -1,0 +1,6 @@
+/target
+/build-aux/appimage/work
+/dist
+/vendor
+*.AppImage
+*.tar.gz

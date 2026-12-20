@@ -1,0 +1,820 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Dennis Walter Godowsky
+//! The GStreamer pipeline. One graph does preview, test takes and recording:
+//!
+//! ```text
+//! background ─┐
+//! camera ─ decode ─ flip ─ box  ─┼─ compositor 1920x1080 ─ tee ─┬─ preview (appsink, 960x540 RGBA)
+//! screen (portal) ─ convert ─────┘                              └─ encoder ─ parse ─┐
+//! mic ─ level ─┬─ audiomixer ─ PCM 48k S24 ─────────────────────────────────────── matroskamux ─ file
+//! desktop ─ level ┘   (or one track each with "separate tracks")
+//! ```
+//!
+//! Layout switches only move compositor pads and change the crop, so they work
+//! mid-recording. Starting/stopping a recording rebuilds the graph (half a
+//! second of preview blink) because a clean rebuild is far more reliable than
+//! hot-plugging a muxer branch (DECISIONS.md #9).
+
+use gst::prelude::*;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::clap::{self, AudioPoint, MotionPoint};
+use crate::devices;
+use crate::encoders::{self, Codec, EncoderInfo, Quality};
+use crate::layout::{self, Layout, LensGeom, CANVAS_H, CANVAS_W};
+use crate::portal::ScreenShare;
+
+pub const PREVIEW_W: i32 = 960;
+pub const PREVIEW_H: i32 = 540;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mode {
+    Preview,
+    Record(PathBuf),
+    /// A short take that is played back and then thrown away.
+    Test(PathBuf),
+}
+
+/// What a pipeline is built from; a snapshot of the settings.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub camera_path: Option<String>,
+    pub mirror: bool,
+    pub lens: LensGeom,
+    pub layout: Layout,
+    pub mic: Option<String>,
+    pub desktop_audio: bool,
+    pub av_offset_ms: i64,
+    pub codec: Codec,
+    pub encoder: String,
+    pub quality: Quality,
+    pub fps: i32,
+    pub separate_tracks: bool,
+}
+
+/// Numbers the UI polls. Written from streaming threads, so all atomics.
+#[derive(Default)]
+pub struct Stats {
+    pub encoded_frames: AtomicU64,
+    pub dropped_frames: AtomicU64,
+    /// Wall-clock ms of the last camera frame (0 = never).
+    pub last_camera_ms: AtomicU64,
+    /// f64 bits, dBFS
+    pub mic_peak: AtomicU64,
+    pub desk_peak: AtomicU64,
+    /// Wall-clock ms of the last clip (peak >= -1 dBFS).
+    pub last_clip_ms: AtomicU64,
+}
+
+impl Stats {
+    pub fn reset(&self) {
+        self.encoded_frames.store(0, Ordering::Relaxed);
+        self.dropped_frames.store(0, Ordering::Relaxed);
+        self.last_camera_ms.store(0, Ordering::Relaxed);
+        self.mic_peak.store((-90.0f64).to_bits(), Ordering::Relaxed);
+        self.desk_peak.store((-90.0f64).to_bits(), Ordering::Relaxed);
+    }
+    pub fn mic_db(&self) -> f64 {
+        f64::from_bits(self.mic_peak.load(Ordering::Relaxed))
+    }
+    pub fn desk_db(&self) -> f64 {
+        f64::from_bits(self.desk_peak.load(Ordering::Relaxed))
+    }
+}
+
+/// Test sources instead of real devices (CI and `--engine-test`).
+pub fn fake_sources() -> bool {
+    std::env::var_os("PHOSPHOR_REACT_FAKE_SOURCES").is_some()
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Geometry that streaming threads and the UI both touch.
+struct Geo {
+    layout: Layout,
+    lens: LensGeom,
+    camera_frame: Option<(i32, i32)>,
+    screen_frame: Option<(i32, i32)>,
+    cam_pad: Option<gst::Pad>,
+    scr_pad: Option<gst::Pad>,
+    crop: Option<gst::Element>,
+    /// Crop currently set on videocrop.
+    crop_now: Option<layout::Crop>,
+    /// Camera box waiting for the re-cropped frames to reach the compositor.
+    pending_cam_box: Option<layout::Rect>,
+}
+
+fn place(pad: &gst::Pad, b: layout::Rect) {
+    pad.set_property("xpos", b.x);
+    pad.set_property("ypos", b.y);
+    pad.set_property("width", b.w);
+    pad.set_property("height", b.h);
+}
+
+impl Geo {
+    fn apply(&mut self) {
+        let r = layout::regions(self.layout);
+        if let Some(pad) = self.cam_pad.clone() {
+            match r.camera {
+                Some(b) => {
+                    pad.set_property("zorder", if r.camera_on_top { 3u32 } else { 1u32 });
+                    let new_crop = self
+                        .camera_frame
+                        .map(|(fw, fh)| layout::camera_crop(fw, fh, self.lens, b.w, b.h));
+                    match (&self.crop, new_crop) {
+                        (Some(crop), Some(c)) if self.crop_now != Some(c) => {
+                            // A new crop changes the frame size. Move the pad only
+                            // when frames of the new size arrive (camq caps probe),
+                            // so no frame is ever drawn stretched into the wrong box.
+                            crop.set_property("left", c.left);
+                            crop.set_property("right", c.right);
+                            crop.set_property("top", c.top);
+                            crop.set_property("bottom", c.bottom);
+                            // Make the new size take effect on the next frame
+                            // (otherwise it can wait for an unrelated renegotiation).
+                            if let Some(src) = crop.static_pad("src") {
+                                src.mark_reconfigure();
+                            }
+                            pad.push_event(gst::event::Reconfigure::new());
+                            self.crop_now = Some(c);
+                            self.pending_cam_box = Some(b);
+                        }
+                        _ => {
+                            self.pending_cam_box = None;
+                            place(&pad, b);
+                            pad.set_property("alpha", 1.0f64);
+                        }
+                    }
+                }
+                None => {
+                    self.pending_cam_box = None;
+                    pad.set_property("alpha", 0.0f64);
+                }
+            }
+        }
+        if let Some(pad) = &self.scr_pad {
+            match r.screen_area {
+                Some(area) => {
+                    let (sw, sh) = self.screen_frame.unwrap_or((area.w, area.h));
+                    place(pad, layout::fit(sw, sh, area));
+                    pad.set_property("zorder", 2u32);
+                    pad.set_property("alpha", 1.0f64);
+                }
+                None => pad.set_property("alpha", 0.0f64),
+            }
+        }
+    }
+
+    /// Re-cropped camera frames have reached the compositor's queue exit.
+    fn camera_caps_arrived(&mut self) {
+        if let (Some(b), Some(pad)) = (self.pending_cam_box.take(), &self.cam_pad) {
+            place(pad, b);
+            pad.set_property("alpha", 1.0f64);
+        }
+    }
+}
+
+pub enum Event {
+    Error(String),
+    Eos,
+}
+
+pub struct Engine {
+    pipeline: Option<gst::Pipeline>,
+    _bus_watch: Option<gst::bus::BusWatchGuard>,
+    geo: Arc<Mutex<Geo>>,
+    pub stats: Arc<Stats>,
+    preview: Option<gst_app::AppSink>,
+    pub mode: Mode,
+    pub encoder: Option<EncoderInfo>,
+    clap_audio: Arc<Mutex<Vec<AudioPoint>>>,
+    clap_motion: Arc<Mutex<Vec<MotionPoint>>>,
+    file_done: Arc<std::sync::atomic::AtomicBool>,
+    on_event: std::rc::Rc<dyn Fn(Event)>,
+}
+
+fn make(factory: &str, name: Option<&str>) -> Result<gst::Element, String> {
+    let mut b = gst::ElementFactory::make(factory);
+    if let Some(n) = name {
+        b = b.name(n);
+    }
+    b.build().map_err(|_| format!("Missing GStreamer element \"{factory}\" (see Diagnostics)."))
+}
+
+fn caps(s: &str) -> gst::Element {
+    gst::ElementFactory::make("capsfilter")
+        .property("caps", s.parse::<gst::Caps>().expect("static caps"))
+        .build()
+        .expect("capsfilter is core")
+}
+
+fn leaky_queue(name: Option<&str>, buffers: u32) -> Result<gst::Element, String> {
+    let q = make("queue", name)?;
+    q.set_property_from_str("leaky", "downstream");
+    q.set_property("max-size-buffers", buffers);
+    q.set_property("max-size-bytes", 0u32);
+    q.set_property("max-size-time", 0u64);
+    Ok(q)
+}
+
+fn set_if<V: Into<gst::glib::Value>>(e: &gst::Element, prop: &str, v: V) {
+    if e.find_property(prop).is_some() {
+        e.set_property(prop, v);
+    }
+}
+
+fn link(chain: &[&gst::Element]) -> Result<(), String> {
+    gst::Element::link_many(chain.iter().copied()).map_err(|e| format!("link failed: {e}"))
+}
+
+impl Engine {
+    pub fn new(on_event: std::rc::Rc<dyn Fn(Event)>) -> Engine {
+        let stats = Arc::new(Stats::default());
+        stats.reset();
+        Engine {
+            pipeline: None,
+            _bus_watch: None,
+            geo: Arc::new(Mutex::new(Geo {
+                layout: Layout::React,
+                lens: LensGeom::default(),
+                camera_frame: None,
+                screen_frame: None,
+                cam_pad: None,
+                scr_pad: None,
+                crop: None,
+                crop_now: None,
+                pending_cam_box: None,
+            })),
+            stats,
+            preview: None,
+            mode: Mode::Preview,
+            encoder: None,
+            clap_audio: Arc::new(Mutex::new(Vec::new())),
+            clap_motion: Arc::new(Mutex::new(Vec::new())),
+            file_done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            on_event,
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(p) = self.pipeline.take() {
+            let _ = p.set_state(gst::State::Null);
+        }
+        self._bus_watch = None;
+        self.preview = None;
+        let mut g = self.geo.lock().unwrap();
+        g.cam_pad = None;
+        g.scr_pad = None;
+        g.crop = None;
+        g.crop_now = None;
+        g.pending_cam_box = None;
+    }
+
+    /// Ask a recording or test take to finish cleanly. EOS goes in only where
+    /// the file is fed: before the encoder (so it drains its look-ahead) and
+    /// into each audio track. Capture keeps running until shutdown, so every
+    /// stream stops at the same moment. `take_file_done()` turns true once the
+    /// muxer has written its index and handed EOS to the file.
+    pub fn finish(&self) {
+        let Some(p) = &self.pipeline else { return };
+        for name in ["encq", "micq", "deskq"] {
+            if let Some(pad) = p.by_name(name).and_then(|q| q.static_pad("sink")) {
+                pad.send_event(gst::event::Eos::new());
+            }
+        }
+    }
+
+    pub fn take_file_done(&self) -> bool {
+        self.file_done.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn set_layout(&self, l: Layout) {
+        {
+            let mut g = self.geo.lock().unwrap();
+            g.layout = l;
+            g.apply();
+        }
+        self.settle_camera_box();
+    }
+
+    pub fn set_lens(&self, lens: LensGeom) {
+        {
+            let mut g = self.geo.lock().unwrap();
+            g.lens = lens;
+            g.apply();
+        }
+        self.settle_camera_box();
+    }
+
+    /// The camera box normally moves when re-cropped frames arrive. On a busy
+    /// machine that can lag, so never wait longer than ~200 ms.
+    fn settle_camera_box(&self) {
+        let geo = self.geo.clone();
+        gst::glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+            geo.lock().unwrap().camera_caps_arrived();
+        });
+    }
+
+    pub fn set_mirror(&self, on: bool) {
+        if let Some(f) = self.pipeline.as_ref().and_then(|p| p.by_name("camflip")) {
+            f.set_property_from_str("video-direction", if on { "horiz" } else { "identity" });
+        }
+    }
+
+    pub fn set_preview_enabled(&self, on: bool) {
+        if let Some(v) = self.pipeline.as_ref().and_then(|p| p.by_name("pvalve")) {
+            v.set_property("drop", !on);
+        }
+    }
+
+    /// Latest preview frame as (width, height, stride, RGBA bytes).
+    pub fn pull_preview(&self) -> Option<(i32, i32, usize, gst::glib::Bytes)> {
+        let sink = self.preview.as_ref()?;
+        let sample = sink.try_pull_sample(gst::ClockTime::ZERO)?;
+        let info = gst_video::VideoInfo::from_caps(sample.caps()?).ok()?;
+        let buf = sample.buffer()?;
+        let map = buf.map_readable().ok()?;
+        Some((
+            info.width() as i32,
+            info.height() as i32,
+            info.stride()[0] as usize,
+            gst::glib::Bytes::from(map.as_slice()),
+        ))
+    }
+
+    pub fn clap_result(&self) -> Result<clap::ClapResult, clap::ClapError> {
+        let a = self.clap_audio.lock().unwrap();
+        let m = self.clap_motion.lock().unwrap();
+        clap::analyse(&a, &m)
+    }
+
+    /// Play a finished file in the preview (test takes).
+    pub fn play_file(&mut self, path: &Path) -> Result<(), String> {
+        self.shutdown();
+        let uri = gst::glib::filename_to_uri(path, None).map_err(|e| e.to_string())?;
+        let playbin = make("playbin", Some("player"))?;
+        playbin.set_property("uri", uri.as_str());
+        let vbin = gst::parse::bin_from_description(
+            &format!(
+                "videoconvert ! videoscale ! video/x-raw,format=RGBA,width={PREVIEW_W},height={PREVIEW_H},pixel-aspect-ratio=1/1 ! appsink name=psink max-buffers=2 drop=false wait-on-eos=false"
+            ),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+        let sink = vbin
+            .by_name("psink")
+            .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+            .ok_or("appsink missing")?;
+        playbin.set_property("video-sink", &vbin);
+        let pipeline = gst::Pipeline::with_name("playback");
+        pipeline.add(&playbin).map_err(|e| e.to_string())?;
+        self.watch_bus(&pipeline);
+        self.preview = Some(sink);
+        pipeline.set_state(gst::State::Playing).map_err(|e| e.to_string())?;
+        self.pipeline = Some(pipeline);
+        Ok(())
+    }
+
+    fn watch_bus(&mut self, pipeline: &gst::Pipeline) {
+        let bus = pipeline.bus().expect("pipeline bus");
+        let on_event = self.on_event.clone();
+        let stats = self.stats.clone();
+        let clap_audio = self.clap_audio.clone();
+        let collect = matches!(self.mode, Mode::Test(_));
+        let guard = bus
+            .add_watch_local(move |_, msg| {
+                use gst::MessageView;
+                match msg.view() {
+                    MessageView::Error(e) => {
+                        let src = e.src().map(|s| s.name().to_string()).unwrap_or_default();
+                        on_event(Event::Error(format!("{src}: {}", e.error())));
+                    }
+                    MessageView::Eos(_) => on_event(Event::Eos),
+                    MessageView::Element(el) => {
+                        if let Some(s) = el.structure() {
+                            if s.name() == "level" {
+                                handle_level(msg, s, &stats, &clap_audio, collect);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                gst::glib::ControlFlow::Continue
+            })
+            .expect("one bus watch per pipeline");
+        self._bus_watch = Some(guard);
+    }
+
+    /// Build and start a pipeline for `mode`.
+    pub fn start(&mut self, mode: Mode, plan: &Plan, screen: Option<&ScreenShare>) -> Result<(), String> {
+        self.shutdown();
+        self.stats.reset();
+        self.file_done.store(false, Ordering::Release);
+        self.mode = mode.clone();
+        self.clap_audio.lock().unwrap().clear();
+        self.clap_motion.lock().unwrap().clear();
+        {
+            let mut g = self.geo.lock().unwrap();
+            g.layout = plan.layout;
+            g.lens = plan.lens;
+            g.camera_frame = None;
+            g.screen_frame = screen.and_then(|s| s.size);
+        }
+        let pipeline = gst::Pipeline::with_name("react");
+        match self.build(&pipeline, &mode, plan, screen) {
+            Ok(()) => {}
+            Err(e) => {
+                let _ = pipeline.set_state(gst::State::Null);
+                self.shutdown();
+                return Err(e);
+            }
+        }
+        self.watch_bus(&pipeline);
+        self.geo.lock().unwrap().apply();
+        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            let _ = pipeline.set_state(gst::State::Null);
+            self.shutdown();
+            return Err(format!("Couldn't start capture: {e}. A camera may be busy in another app."));
+        }
+        self.pipeline = Some(pipeline);
+        Ok(())
+    }
+
+    fn build(&mut self, p: &gst::Pipeline, mode: &Mode, plan: &Plan, screen: Option<&ScreenShare>) -> Result<(), String> {
+        let fps = plan.fps;
+        let raw_canvas = format!(
+            "video/x-raw,width={CANVAS_W},height={CANVAS_H},framerate={fps}/1,pixel-aspect-ratio=1/1"
+        );
+
+        // --- canvas: a live dark background keeps time even with no sources.
+        let bg = make("videotestsrc", Some("background"))?;
+        bg.set_property("is-live", true);
+        bg.set_property_from_str("pattern", "solid-color");
+        bg.set_property("foreground-color", 0xff0b0d10u32);
+        let bgcaps = caps(&raw_canvas);
+        let comp = make("compositor", Some("comp"))?;
+        comp.set_property_from_str("background", "black");
+        let outcaps = caps(&raw_canvas);
+        let vconv = make("videoconvert", None)?;
+        let vtee = make("tee", Some("vtee"))?;
+        p.add_many([&bg, &bgcaps, &comp, &outcaps, &vconv, &vtee]).map_err(|e| e.to_string())?;
+        link(&[&bg, &bgcaps])?;
+        let bgpad = comp.request_pad_simple("sink_%u").ok_or("compositor pad")?;
+        bgpad.set_property("zorder", 0u32);
+        bgcaps.static_pad("src").unwrap().link(&bgpad).map_err(|e| e.to_string())?;
+        link(&[&comp, &outcaps, &vconv, &vtee])?;
+
+        // --- preview
+        let pq = leaky_queue(None, 2)?;
+        let valve = make("valve", Some("pvalve"))?;
+        let pscale = make("videoscale", None)?;
+        let pconv = make("videoconvert", None)?;
+        let pcaps = caps(&format!(
+            "video/x-raw,format=RGBA,width={PREVIEW_W},height={PREVIEW_H},pixel-aspect-ratio=1/1"
+        ));
+        let psink = gst_app::AppSink::builder()
+            .name("psink")
+            .max_buffers(1)
+            .drop(true)
+            .sync(false)
+            .wait_on_eos(false) // never hold up a recording's EOS
+            .build();
+        p.add_many([&pq, &valve, &pscale, &pconv, &pcaps, psink.upcast_ref()]).map_err(|e| e.to_string())?;
+        link(&[&vtee, &pq, &valve, &pscale, &pconv, &pcaps, psink.upcast_ref()])?;
+        self.preview = Some(psink);
+
+        // --- camera / capture card
+        if let Some(path) = &plan.camera_path {
+            self.build_camera(p, &comp, path, plan, matches!(mode, Mode::Test(_)))?;
+        }
+
+        // --- screen or window from the portal
+        if screen.is_none() && fake_sources() {
+            let src = make("videotestsrc", Some("screensrc"))?;
+            src.set_property("is-live", true);
+            src.set_property_from_str("pattern", "ball");
+            let c = caps(&format!("video/x-raw,width=2560,height=1440,framerate={fps}/1"));
+            let sconv = make("videoconvert", Some("scrconv"))?;
+            let sq = leaky_queue(None, 3)?;
+            p.add_many([&src, &c, &sconv, &sq]).map_err(|e| e.to_string())?;
+            link(&[&src, &c, &sconv, &sq])?;
+            let pad = comp.request_pad_simple("sink_%u").ok_or("compositor pad")?;
+            sq.static_pad("src").unwrap().link(&pad).map_err(|e| e.to_string())?;
+            let mut g = self.geo.lock().unwrap();
+            g.screen_frame = Some((2560, 1440));
+            g.scr_pad = Some(pad);
+        }
+        if let Some(sc) = screen {
+            let fd = sc.dup_fd().ok_or("Couldn't reuse the screen share. Pick the screen again.")?;
+            let src = make("pipewiresrc", Some("screensrc"))?;
+            src.set_property("fd", fd);
+            src.set_property("path", sc.node_id.to_string());
+            src.set_property("do-timestamp", true);
+            // Re-send the last frame when the screen is still, so a static
+            // slide doesn't stall the stream.
+            set_if(&src, "keepalive-time", 1000i32);
+            let sconv = make("videoconvert", Some("scrconv"))?;
+            set_if(&sconv, "n-threads", 4u32);
+            let sq = leaky_queue(None, 3)?;
+            p.add_many([&src, &sconv, &sq]).map_err(|e| e.to_string())?;
+            link(&[&src, &sconv, &sq])?;
+            let pad = comp.request_pad_simple("sink_%u").ok_or("compositor pad")?;
+            sq.static_pad("src").unwrap().link(&pad).map_err(|e| e.to_string())?;
+            let geo = self.geo.clone();
+            sconv.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if let Some(gst::PadProbeData::Event(ev)) = &info.data {
+                    if let gst::EventView::Caps(c) = ev.view() {
+                        if let Ok(vi) = gst_video::VideoInfo::from_caps(c.caps()) {
+                            let mut g = geo.lock().unwrap();
+                            g.screen_frame = Some((vi.width() as i32, vi.height() as i32));
+                            g.apply();
+                        }
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+            self.geo.lock().unwrap().scr_pad = Some(pad);
+        }
+
+        // --- audio
+        let mut audio_tails: Vec<(gst::Element, bool)> = Vec::new(); // (queue, is_mic)
+        let interval: u64 = if matches!(mode, Mode::Test(_)) { 10_000_000 } else { 50_000_000 };
+        if let Some(mic) = &plan.mic {
+            audio_tails.push((self.audio_chain(p, mic, "mic", interval)?, true));
+        }
+        if plan.desktop_audio {
+            audio_tails.push((self.audio_chain(p, "@DEFAULT_MONITOR@", "desk", interval)?, false));
+        }
+
+        match mode {
+            Mode::Preview => {
+                for (q, _) in &audio_tails {
+                    let sink = make("fakesink", None)?;
+                    sink.set_property("sync", false);
+                    sink.set_property("async", false);
+                    p.add(&sink).map_err(|e| e.to_string())?;
+                    link(&[q, &sink])?;
+                }
+                self.encoder = encoders::pick(plan.codec, &plan.encoder);
+            }
+            Mode::Record(path) | Mode::Test(path) => {
+                let mux = make("matroskamux", Some("mux"))?;
+                let fsink = make("filesink", None)?;
+                fsink.set_property("location", path.to_string_lossy().to_string());
+                p.add_many([&mux, &fsink]).map_err(|e| e.to_string())?;
+                link(&[&mux, &fsink])?;
+                let done = self.file_done.clone();
+                fsink.static_pad("sink").unwrap().add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                    if let Some(gst::PadProbeData::Event(ev)) = &info.data {
+                        if ev.type_() == gst::EventType::Eos {
+                            done.store(true, Ordering::Release);
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+                self.build_encoder(p, &vtee, &mux, plan)?;
+
+                // A/V offset: positive delays the mic, negative the camera.
+                let off_ns = plan.av_offset_ms * 1_000_000;
+                for (q, is_mic) in &audio_tails {
+                    if *is_mic && off_ns > 0 {
+                        q.static_pad("src").unwrap().set_offset(off_ns);
+                    }
+                }
+                if off_ns < 0 {
+                    if let Some(cq) = p.by_name("camq") {
+                        cq.static_pad("src").unwrap().set_offset(-off_ns);
+                    }
+                }
+                let pcm = "audio/x-raw,format=S24LE,rate=48000,channels=2";
+                if plan.separate_tracks || audio_tails.len() <= 1 {
+                    for (q, _) in &audio_tails {
+                        let conv = make("audioconvert", None)?;
+                        let c = caps(pcm);
+                        p.add_many([&conv, &c]).map_err(|e| e.to_string())?;
+                        link(&[q, &conv, &c, &mux])?;
+                    }
+                } else {
+                    let amix = make("audiomixer", Some("amix"))?;
+                    let conv = make("audioconvert", None)?;
+                    let c = caps(pcm);
+                    p.add_many([&amix, &conv, &c]).map_err(|e| e.to_string())?;
+                    for (q, _) in &audio_tails {
+                        link(&[q, &amix])?;
+                    }
+                    link(&[&amix, &conv, &c, &mux])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_camera(&mut self, p: &gst::Pipeline, comp: &gst::Element, path: &str, plan: &Plan, collect_motion: bool) -> Result<(), String> {
+        let src = if fake_sources() {
+            let s = make("videotestsrc", Some("camsrc"))?;
+            s.set_property("is-live", true);
+            s.set_property_from_str("pattern", "smpte");
+            s
+        } else {
+            let s = make("v4l2src", Some("camsrc"))?;
+            s.set_property("device", path);
+            s
+        };
+        // Prefer 1080p, raw (lowest latency) before MJPEG; take anything else.
+        let ccaps = caps(
+            "video/x-raw,width=1920,height=1080; image/jpeg,width=1920,height=1080; video/x-raw; image/jpeg",
+        );
+        let dec = make("decodebin", None)?;
+        let cconv = make("videoconvert", Some("camconv"))?;
+        set_if(&cconv, "n-threads", 2u32);
+        let flip = make("videoflip", Some("camflip"))?;
+        flip.set_property_from_str("video-direction", if plan.mirror { "horiz" } else { "identity" });
+        // videobox, not videocrop: videocrop may only attach a crop meta that the
+        // compositor ignores; videobox always crops the pixels.
+        let crop = make("videobox", Some("camcrop"))?;
+        let cq = leaky_queue(Some("camq"), 3)?;
+        p.add_many([&src, &ccaps, &dec, &cconv, &flip, &crop, &cq]).map_err(|e| e.to_string())?;
+        link(&[&src, &ccaps, &dec])?;
+        let conv_sink = cconv.static_pad("sink").unwrap();
+        dec.connect_pad_added(move |_, pad| {
+            let is_video = pad
+                .current_caps()
+                .and_then(|c| c.structure(0).map(|s| s.name().starts_with("video/")))
+                .unwrap_or(true);
+            if is_video && !conv_sink.is_linked() {
+                let _ = pad.link(&conv_sink);
+            }
+        });
+        if collect_motion {
+            let tee = make("tee", None)?;
+            p.add(&tee).map_err(|e| e.to_string())?;
+            link(&[&cconv, &flip, &crop, &tee, &cq])?;
+            self.motion_branch(p, &tee)?;
+        } else {
+            link(&[&cconv, &flip, &crop, &cq])?;
+        }
+        let pad = comp.request_pad_simple("sink_%u").ok_or("compositor pad")?;
+        cq.static_pad("src").unwrap().link(&pad).map_err(|e| e.to_string())?;
+
+        // Learn the camera's frame size, then crop for the current layout.
+        let geo = self.geo.clone();
+        cconv.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(ev)) = &info.data {
+                if let gst::EventView::Caps(c) = ev.view() {
+                    if let Ok(vi) = gst_video::VideoInfo::from_caps(c.caps()) {
+                        let mut g = geo.lock().unwrap();
+                        g.camera_frame = Some((vi.width() as i32, vi.height() as i32));
+                        g.apply();
+                    }
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+        let geo = self.geo.clone();
+        cq.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(ev)) = &info.data {
+                if ev.type_() == gst::EventType::Caps {
+                    geo.lock().unwrap().camera_caps_arrived();
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+        let stats = self.stats.clone();
+        cq.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            stats.last_camera_ms.store(now_ms(), Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+        let mut g = self.geo.lock().unwrap();
+        g.cam_pad = Some(pad);
+        g.crop = Some(crop);
+        Ok(())
+    }
+
+    /// Tiny greyscale copies of the camera for clap detection (test takes only).
+    fn motion_branch(&self, p: &gst::Pipeline, tee: &gst::Element) -> Result<(), String> {
+        let q = leaky_queue(None, 4)?;
+        let scale = make("videoscale", None)?;
+        let conv = make("videoconvert", None)?;
+        let c = caps("video/x-raw,format=GRAY8,width=64,height=36");
+        let sink = gst_app::AppSink::builder().sync(false).max_buffers(8).drop(false).wait_on_eos(false).build();
+        p.add_many([&q, &scale, &conv, &c, sink.upcast_ref()]).map_err(|e| e.to_string())?;
+        link(&[tee, &q, &scale, &conv, &c, sink.upcast_ref()])?;
+        let motion = self.clap_motion.clone();
+        let mut prev: Option<Vec<u8>> = None;
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |s| {
+                    let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if let Some(buf) = sample.buffer() {
+                        if let (Some(pts), Ok(map)) = (buf.pts(), buf.map_readable()) {
+                            let cur = map.as_slice().to_vec();
+                            if let Some(pv) = &prev {
+                                let energy = clap::frame_energy(pv, &cur);
+                                motion.lock().unwrap().push(MotionPoint { t_ns: pts.nseconds(), energy });
+                            }
+                            prev = Some(cur);
+                        }
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        Ok(())
+    }
+
+    fn audio_chain(&self, p: &gst::Pipeline, device: &str, tag: &str, interval_ns: u64) -> Result<gst::Element, String> {
+        let src = if fake_sources() {
+            let s = make("audiotestsrc", Some(&format!("{tag}src")))?;
+            s.set_property("is-live", true);
+            s.set_property("volume", 0.2f64);
+            s
+        } else {
+            devices::audio_source(device, &format!("{tag}src"))?
+        };
+        let conv = make("audioconvert", None)?;
+        let res = make("audioresample", None)?;
+        let c = caps("audio/x-raw,rate=48000,channels=2");
+        let level = make("level", Some(&format!("{tag}level")))?;
+        level.set_property("interval", interval_ns);
+        level.set_property("post-messages", true);
+        let q = make("queue", Some(&format!("{tag}q")))?;
+        q.set_property("max-size-time", 2_000_000_000u64);
+        p.add_many([&src, &conv, &res, &c, &level, &q]).map_err(|e| e.to_string())?;
+        link(&[&src, &conv, &res, &c, &level, &q])?;
+        Ok(q)
+    }
+
+    fn build_encoder(&mut self, p: &gst::Pipeline, vtee: &gst::Element, mux: &gst::Element, plan: &Plan) -> Result<(), String> {
+        let info = encoders::pick(plan.codec, &plan.encoder)
+            .ok_or_else(|| encoders::install_hint(plan.codec).to_string())?;
+        let kbps = plan.quality.kbps(plan.codec, plan.fps);
+        let enc = encoders::make(&info, kbps, plan.fps)?;
+        // Leaky: if the encoder can't keep up, frames are dropped (and
+        // counted) rather than stalling the capture.
+        let q = make("queue", Some("encq"))?;
+        q.set_property_from_str("leaky", "downstream");
+        q.set_property("max-size-buffers", 0u32);
+        q.set_property("max-size-bytes", 0u32);
+        q.set_property("max-size-time", 1_000_000_000u64);
+        let conv = make("videoconvert", None)?;
+        set_if(&conv, "n-threads", 4u32);
+        let c = caps(&format!("video/x-raw,format={}", info.format));
+        let parse = make(plan.codec.parser(), None)?;
+        p.add_many([&q, &conv, &c, &enc, &parse]).map_err(|e| e.to_string())?;
+        link(&[vtee, &q, &conv, &c, &enc, &parse, mux])?;
+        let stats = self.stats.clone();
+        q.connect("overrun", false, move |_| {
+            stats.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        let stats = self.stats.clone();
+        enc.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            stats.encoded_frames.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+        self.encoder = Some(info);
+        Ok(())
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn handle_level(
+    msg: &gst::Message,
+    s: &gst::StructureRef,
+    stats: &Stats,
+    clap_audio: &Mutex<Vec<AudioPoint>>,
+    collect: bool,
+) {
+    let Some(src) = msg.src().map(|s| s.name().to_string()) else { return };
+    let peak = s
+        .get::<gst::glib::ValueArray>("peak")
+        .ok()
+        .map(|arr| arr.iter().filter_map(|v| v.get::<f64>().ok()).fold(-90.0f64, f64::max))
+        .unwrap_or(-90.0)
+        .max(-90.0);
+    if peak >= -1.0 {
+        stats.last_clip_ms.store(now_ms(), Ordering::Relaxed);
+    }
+    if src == "miclevel" {
+        stats.mic_peak.store(peak.to_bits(), Ordering::Relaxed);
+        if collect {
+            if let Ok(rt) = s.get::<gst::ClockTime>("running-time") {
+                clap_audio.lock().unwrap().push(AudioPoint { t_ns: rt.nseconds(), peak_db: peak });
+            }
+        }
+    } else if src == "desklevel" {
+        stats.desk_peak.store(peak.to_bits(), Ordering::Relaxed);
+    }
+}
