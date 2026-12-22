@@ -46,6 +46,17 @@ Recordings go to `~/Videos/PhosphorReact/`, named like
 
 ## Install
 
+### RPM (Rocky / RHEL 10, recommended)
+
+Download `phosphor-react-<version>-1.el10.x86_64.rpm` from Releases, then:
+
+```bash
+sudo dnf install ./phosphor-react-*.el10.x86_64.rpm
+```
+
+This brings in everything it needs except codecs, which stay your choice
+(below).
+
 ### AppImage
 
 Download `Phosphor-React-<version>-x86_64.AppImage` from Releases, then:

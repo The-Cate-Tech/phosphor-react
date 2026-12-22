@@ -187,3 +187,13 @@ The package names in these hints were checked against Rocky 10.3, EPEL 10 and
 RPM Fusion for EL 10 on 2026-12-22. NVENC, NVDEC and VA-API are in Rocky's own
 `gstreamer1-plugins-bad-free`; the earlier advice to get them from RPM Fusion's
 `-freeworld` package was wrong for EL10, where it holds only H.265 and RTMP.
+
+### 21. The RPM is the primary package; no Flatpak for now
+
+Dennis, 2026-12-22: target Rocky/RHEL 10+ with the RPM first. This adds to #12:
+the AppImage and tarball stay. The RPM requires the system's GTK, libadwaita,
+GStreamer and portal, and only *suggests* codec packages, so installing React
+never installs a codec (#6). A Flatpak would run on the Flatpak runtime's own
+GStreamer instead of Rocky's, so the encoders and decoders installed on the PC
+would not be the ones it uses; that is the opposite of how React works, and NVENC
+and capture cards inside the sandbox are untested. Revisit if someone needs it.

@@ -14,4 +14,5 @@ First version.
 - H.264 and AV1 with system encoders only; encoder, fps, drops, CPU and GPU in the status bar
 - Crash-safe MKV + PCM master; optional MOV master and MP4 copy (lossless remux)
 - Diagnostics, `--selftest`, `--engine-test`, `--layout-shots`
+- Packages: RPM for Rocky/RHEL 10 (recommended), AppImage, tarball
 - Phosphor Modern look; camcorder "React" icon
