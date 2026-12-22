@@ -185,6 +185,9 @@ impl Geo {
 pub enum Event {
     Error(String),
     Eos,
+    /// GStreamer had no plugin for something in the file it was asked to play
+    /// (its own description, e.g. "H.264 decoder"). It plays the rest.
+    MissingPlugin(String),
 }
 
 pub struct Engine {
@@ -412,6 +415,9 @@ impl Engine {
                         if let Some(s) = el.structure() {
                             if s.name() == "level" {
                                 handle_level(msg, s, &stats, &clap_audio, collect);
+                            } else if s.name() == "missing-plugin" {
+                                let what = s.get::<String>("name").unwrap_or_else(|_| "decoder".into());
+                                on_event(Event::MissingPlugin(what));
                             }
                         }
                     }

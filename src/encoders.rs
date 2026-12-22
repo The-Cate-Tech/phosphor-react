@@ -217,15 +217,48 @@ pub fn make(info: &EncoderInfo, kbps: u32, fps: i32) -> Result<gst::Element, Str
     Ok(e)
 }
 
-/// One plain line for Diagnostics when a codec has no encoder.
+/// Can this machine show video in this codec? Recording needs an encoder;
+/// playing the test take back needs a decoder, which is a separate piece.
+pub fn decoders(codec: Codec) -> Vec<String> {
+    let caps = gst::Caps::builder(match codec {
+        Codec::H264 => "video/x-h264",
+        Codec::Av1 => "video/x-av1",
+    })
+    .build();
+    let mut list = gst::ElementFactory::factories_with_type(
+        gst::ElementFactoryType::DECODER | gst::ElementFactoryType::MEDIA_VIDEO,
+        gst::Rank::MARGINAL,
+    )
+    .into_iter()
+    .filter(|f| f.can_sink_any_caps(&caps))
+    .collect::<Vec<_>>();
+    list.sort_by_key(|f| std::cmp::Reverse(f.rank()));
+    list.into_iter().map(|f| f.name().to_string()).collect()
+}
+
+/// What to install when a codec has no encoder. Package names checked against
+/// Rocky Linux 10.3, EPEL 10 and RPM Fusion for EL 10 (DECISIONS.md #20).
 pub fn install_hint(codec: Codec) -> &'static str {
     match codec {
         Codec::H264 => "No H.264 encoder found. Phosphor React doesn't bundle one (patents). \
-            With RPM Fusion enabled: sudo dnf install gstreamer1-plugins-ugly (x264) or \
-            gstreamer1-plugins-bad-freeworld (NVENC/VA-API). Or Cisco's OpenH264: \
-            sudo dnf install gstreamer1-plugin-openh264.",
-        Codec::Av1 => "No AV1 encoder found. AV1 is royalty-free, but EL10's own GStreamer \
-            build may leave the encoders out. Check gstreamer1-plugins-bad-free and \
-            RPM Fusion's gstreamer1-plugins-bad-freeworld (svtav1enc, nvav1enc).",
+            On an NVIDIA, AMD or Intel GPU: sudo dnf install gstreamer1-plugins-bad-free \
+            (plus the graphics driver). On the CPU, with RPM Fusion enabled: \
+            sudo dnf install gstreamer1-plugins-ugly (x264).",
+        Codec::Av1 => "No AV1 encoder found. AV1 is royalty-free. On a GPU that can encode it: \
+            sudo dnf install gstreamer1-plugins-bad-free (plus the graphics driver). \
+            On the CPU, with EPEL enabled: sudo dnf install gstreamer1-svt-av1.",
+    }
+}
+
+/// What to install when a codec can be recorded but not played back.
+pub fn playback_hint(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H264 => "No H.264 decoder found. Recording still works; only the test take's \
+            picture can't be shown here. On a GPU: sudo dnf install gstreamer1-plugins-bad-free \
+            (plus the graphics driver). On the CPU, with EPEL and RPM Fusion enabled: \
+            sudo dnf install --allowerasing gstreamer1-plugin-libav ffmpeg-libs.",
+        Codec::Av1 => "No AV1 decoder found. Recording still works; only the test take's \
+            picture can't be shown here. On a GPU that can decode AV1: \
+            sudo dnf install gstreamer1-plugins-bad-free (plus the graphics driver).",
     }
 }

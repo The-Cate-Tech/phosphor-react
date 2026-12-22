@@ -52,10 +52,17 @@ pub fn report() -> String {
         for e in list {
             s.push_str(&format!("  {} · {} ({})\n", e.short, e.runs_on, e.element));
         }
+        let play = encoders::decoders(codec);
+        s.push_str(&format!("{} playback (test takes)\n", codec.label()));
+        if play.is_empty() {
+            s.push_str(&format!("  none. {}\n", encoders::playback_hint(codec)));
+        } else {
+            s.push_str(&format!("  {}\n", play.join(", ")));
+        }
     }
     s.push_str(
-        "\nNotes\n  NVENC needs the NVIDIA driver's GStreamer nvcodec support (RPM Fusion's\n  \
-         gstreamer1-plugins-bad-freeworld). Nothing is bundled or downloaded by this app.\n",
+        "\nNotes\n  NVENC needs the NVIDIA driver and gstreamer1-plugins-bad-free (Rocky's own).\n  \
+         Nothing is bundled or downloaded by this app.\n",
     );
     s
 }
@@ -203,6 +210,7 @@ pub fn engine_test() -> i32 {
                 return Some(match e {
                     Event::Eos => Ok(()),
                     Event::Error(s) => Err(s),
+                    Event::MissingPlugin(s) => Err(format!("missing plugin: {s}")),
                 });
             }
         }
@@ -278,7 +286,16 @@ pub fn engine_test() -> i32 {
         eng.finish();
         let r = pump(15000, &eng, &events);
         let clap = eng.clap_result();
-        println!("ok   test take finished ({r:?}); clap analysis ran: {}", match clap { Ok(c) => format!("{} ms", c.offset_ms), Err(e) => e.to_string() });
+        let frames = eng.stats.encoded_frames.load(std::sync::atomic::Ordering::Relaxed);
+        println!("     test take: {frames} frames; clap analysis ran: {}", match clap { Ok(c) => format!("{} ms", c.offset_ms), Err(e) => e.to_string() });
+        if matches!(r, Some(Ok(()))) && frames > 0 {
+            println!("ok   test take finished");
+        } else {
+            println!("FAIL test take ({r:?}, {frames} frames)");
+            fails += 1;
+        }
+        events.borrow_mut().clear();
+        let can_play = !encoders::decoders(codec).is_empty();
         // A fakesink for audio: this tests the video path, and a machine with
         // no sound server (CI) would otherwise fail to start playback at all.
         let quiet = gst::ElementFactory::make("fakesink").property("sync", true).build().ok();
@@ -291,17 +308,28 @@ pub fn engine_test() -> i32 {
             // frame. Wait for a frame directly (up to 5 s).
             let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut got = false;
-            while !got && std::time::Instant::now() < end {
+            let mut missing = None;
+            while !got && missing.is_none() && std::time::Instant::now() < end {
                 ctx.iteration(false);
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 got = eng.pull_preview().is_some();
+                missing = events.borrow().iter().find_map(|e| match e {
+                    Event::MissingPlugin(s) => Some(s.clone()),
+                    _ => None,
+                });
             }
-            if got {
-                println!("ok   test playback frames")
-            } else {
-                let last = events.borrow_mut().pop_front();
-                println!("FAIL no playback frames (last event: {last:?})");
-                fails += 1
+            match (got, missing) {
+                (true, _) => println!("ok   test playback frames"),
+                // No decoder on this machine: the app has to say so rather
+                // than show a blank picture, and this is how it finds out.
+                (false, Some(s)) if !can_play => {
+                    println!("ok   missing decoder reported ({s})");
+                    println!("skip test playback frames: {}", encoders::playback_hint(codec));
+                }
+                (false, m) => {
+                    println!("FAIL no playback frames (decoders: {:?}, missing: {m:?}, events: {:?})", encoders::decoders(codec), events.borrow());
+                    fails += 1;
+                }
             }
         }
         eng.shutdown();

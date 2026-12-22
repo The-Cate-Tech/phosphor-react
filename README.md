@@ -71,7 +71,7 @@ cd phosphor-react-<version>
 ./install.sh            # installs to ~/.local; ./install.sh --prefix /usr/local as root for everyone
 ```
 
-### Encoders (your choice, never bundled)
+### Encoders and decoders (your choice, never bundled)
 
 Run **Diagnostics** (menu) or `phosphor-react --diagnostics` to see what you
 have. Phosphor React doesn't ship or download codecs (see
@@ -79,9 +79,13 @@ have. Phosphor React doesn't ship or download codecs (see
 
 | You want | Install |
 |---|---|
-| H.264 on NVIDIA (NVENC) / AMD-Intel (VA-API) | RPM Fusion: `gstreamer1-plugins-bad-freeworld` |
-| H.264 on the CPU | RPM Fusion: `gstreamer1-plugins-ugly` (x264), or Cisco's `gstreamer1-plugin-openh264` |
-| AV1 | `svtav1enc` / `nvav1enc` from `gstreamer1-plugins-bad-free` or `-freeworld` |
+| H.264 or AV1 on the GPU: NVIDIA (NVENC) or AMD/Intel (VA-API) | `gstreamer1-plugins-bad-free` (Rocky's own), plus the graphics driver |
+| H.264 on the CPU | RPM Fusion: `gstreamer1-plugins-ugly` (x264) |
+| AV1 on the CPU | EPEL: `gstreamer1-svt-av1` |
+| To see test takes played back without a GPU decoder | EPEL and RPM Fusion: `gstreamer1-plugin-libav ffmpeg-libs` (add `--allowerasing`) |
+
+Recording needs an *encoder*; watching the test take needs a *decoder*. Without
+a decoder, recordings are still fine: the test plays sound only and says so.
 
 ## Using it
 

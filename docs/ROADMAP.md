@@ -5,9 +5,8 @@ work on Rocky 10 and are in [TESTING.md](TESTING.md).
 
 ## Before 0.1.0 is released
 
-- Get the engine test passing on GitHub: test-take playback reaches the end
-  without showing a video frame there. Then run the full
-  [manual checklist](TESTING.md) on real hardware and record the results.
+- Run the full [manual checklist](TESTING.md) on real hardware and record the
+  results.
 - Publish 0.1.0 through the suite's release script (Petra builds, tests and
   uploads; GitHub's workflow only makes the draft).
 

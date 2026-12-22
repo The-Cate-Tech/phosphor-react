@@ -48,6 +48,8 @@ the container, not the app; check timing on real hardware (below).
 - [ ] Clap → sync dialog with a plausible number (expect 30–120 ms camera lag)
 - [ ] Apply → offset saved; next test take lips match
 
+- [ ] Diagnostics lists a decoder for H.264 (NVIDIA: `nvh264dec`)
+
 ### Recording
 - [ ] Each codec/encoder: H.264 NVENC, H.264 x264, AV1 NVENC, AV1 SVT
 - [ ] Status bar shows the right encoder, encode fps ≈ frame rate, 0 dropped

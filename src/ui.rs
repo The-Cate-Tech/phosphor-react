@@ -442,6 +442,20 @@ impl App {
         self.ui.toasts.add_toast(t);
     }
 
+    /// The test take recorded fine but there's nothing here to decode it.
+    /// It plays sound only; say why, and where the fix is.
+    fn toast_no_playback(&self) {
+        let codec = Codec::from_id(&self.st.borrow().cfg.codec);
+        let t = adw::Toast::new(&format!(
+            "The test recorded fine, but this PC can't show {} video. Playing sound only.",
+            codec.label()
+        ));
+        t.set_timeout(12);
+        t.set_button_label(Some("How to fix"));
+        t.set_action_name(Some("app.diagnostics"));
+        self.ui.toasts.add_toast(t);
+    }
+
     fn plan(&self) -> Plan {
         let st = self.st.borrow();
         let c = &st.cfg;
@@ -1066,6 +1080,10 @@ impl App {
                     self.update_buttons();
                 }
                 (Event::Eos, Phase::PlayingTest { path }) => self.end_test_playback(path),
+                (Event::MissingPlugin(what), Phase::PlayingTest { .. }) => {
+                    eprintln!("phosphor-react: can't show the test take: missing {what}");
+                    self.toast_no_playback();
+                }
                 (Event::Error(e), phase) => {
                     eprintln!("phosphor-react: {e}");
                     match phase {

@@ -173,3 +173,17 @@ remuxes) run with no devices and no network, so CI can prove both.
 Streaming (AV1 streaming was discussed; recording comes first), pause/resume,
 global hotkeys, the Phosphor bus / local-model hooks, a GPU (GL) compositor,
 look picker. Listed in the README roadmap.
+
+### 20. A missing decoder is reported, not hidden
+
+Recording needs an encoder; playing the test take back needs a decoder, and a
+system can have one without the other (Rocky 10 with only x264 installed does).
+GStreamer then plays the sound, shows nothing and ends normally, which looked
+like a broken app and failed CI's engine test. React now listens for GStreamer's
+"missing plugin" message, says the recording is fine and links to Diagnostics,
+which lists the decoders it found and what to install. Still nothing bundled (#6).
+
+The package names in these hints were checked against Rocky 10.3, EPEL 10 and
+RPM Fusion for EL 10 on 2026-12-22. NVENC, NVDEC and VA-API are in Rocky's own
+`gstreamer1-plugins-bad-free`; the earlier advice to get them from RPM Fusion's
+`-freeworld` package was wrong for EL10, where it holds only H.265 and RTMP.

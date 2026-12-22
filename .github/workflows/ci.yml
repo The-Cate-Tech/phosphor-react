@@ -22,6 +22,9 @@ jobs:
             gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good \
             gstreamer1-plugins-bad-free pipewire-gstreamer
           dnf -y install gstreamer1-plugins-ugly || true
+          # A CPU H.264 decoder, so the test take's playback can be tested too.
+          # EPEL's gst-libav needs RPM Fusion's ffmpeg-libs for H.264.
+          dnf -y install --allowerasing gstreamer1-plugin-libav ffmpeg-libs
       # After the deps step, so git is installed and the checkout is a real
       # repository (the licence step uses git diff).
       - uses: actions/checkout@v4
@@ -41,4 +44,6 @@ jobs:
           export HOME="$(mktemp -d)" XDG_RUNTIME_DIR="$(mktemp -d)"
           ./target/release/phosphor-react --diagnostics
           unshare -rn ./target/release/phosphor-react --selftest
-          unshare -rn ./target/release/phosphor-react --engine-test
+          unshare -rn ./target/release/phosphor-react --engine-test > engine.log 2>&1 || { cat engine.log; exit 1; }
+          cat engine.log
+          grep -q '^ok   test playback frames' engine.log   # must not be skipped here
