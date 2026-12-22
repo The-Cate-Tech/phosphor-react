@@ -33,7 +33,12 @@ jobs:
       - name: Unit tests
         run: cargo test --release --locked
       - name: Offline self-tests
+        # Inside unshare -rn the runner's /github/home (owned by the runner's
+        # uid) shows up as nobody's, so audio clients refuse it ("Home directory
+        # not accessible") and test-take playback got no frames. Use a home
+        # the container's root owns.
         run: |
+          export HOME="$(mktemp -d)" XDG_RUNTIME_DIR="$(mktemp -d)"
           ./target/release/phosphor-react --diagnostics
           unshare -rn ./target/release/phosphor-react --selftest
           unshare -rn ./target/release/phosphor-react --engine-test
