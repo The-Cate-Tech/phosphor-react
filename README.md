@@ -119,13 +119,15 @@ Rust 1.92+. See [docs/BUILDING.md](docs/BUILDING.md) for packaging.
 ## Roadmap
 
 Streaming (AV1), pause/resume, global hotkeys (when EL10's GNOME has the
-portal), Phosphor bus hooks, a GPU compositor for lighter CPU use.
+portal), Phosphor bus hooks, a GPU compositor for lighter CPU use. Details:
+[docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Docs
 
 - [docs/DECISIONS.md](docs/DECISIONS.md): every choice, with the reason
 - [LICENSING.md](LICENSING.md): every dependency, its licence and how it's used
 - [docs/TESTING.md](docs/TESTING.md): manual checklist
+- [docs/ROADMAP.md](docs/ROADMAP.md): what's next, and what's not planned
 - [CHANGELOG.md](CHANGELOG.md)
 - [TRADEMARKS.md](TRADEMARKS.md)
 
