@@ -279,12 +279,15 @@ pub fn engine_test() -> i32 {
         let r = pump(15000, &eng, &events);
         let clap = eng.clap_result();
         println!("ok   test take finished ({r:?}); clap analysis ran: {}", match clap { Ok(c) => format!("{} ms", c.offset_ms), Err(e) => e.to_string() });
-        if let Err(e) = eng.play_file(&take) {
+        // A fakesink for audio: this tests the video path, and a machine with
+        // no sound server (CI) would otherwise fail to start playback at all.
+        let quiet = gst::ElementFactory::make("fakesink").property("sync", true).build().ok();
+        if let Err(e) = eng.play_file_with(&take, quiet) {
             println!("FAIL playback: {e}");
             fails += 1;
         } else {
-            pump(1500, &eng, &events);
-            if eng.pull_preview().is_some() { println!("ok   test playback frames") } else { println!("FAIL no playback frames"); fails += 1 }
+            let r = pump(3000, &eng, &events);
+            if eng.pull_preview().is_some() { println!("ok   test playback frames") } else { println!("FAIL no playback frames ({r:?})"); fails += 1 }
         }
         eng.shutdown();
     } else {

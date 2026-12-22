@@ -357,6 +357,13 @@ impl Engine {
 
     /// Play a finished file in the preview (test takes).
     pub fn play_file(&mut self, path: &Path) -> Result<(), String> {
+        self.play_file_with(path, None)
+    }
+
+    /// `audio_sink`: None plays through the desktop's audio (playbin's
+    /// default). The engine test passes a fakesink, so playback works on a
+    /// machine with no sound server (CI).
+    pub fn play_file_with(&mut self, path: &Path, audio_sink: Option<gst::Element>) -> Result<(), String> {
         self.shutdown();
         let uri = gst::glib::filename_to_uri(path, None).map_err(|e| e.to_string())?;
         let playbin = make("playbin", Some("player"))?;
@@ -373,6 +380,9 @@ impl Engine {
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
             .ok_or("appsink missing")?;
         playbin.set_property("video-sink", &vbin);
+        if let Some(a) = audio_sink {
+            playbin.set_property("audio-sink", &a);
+        }
         let pipeline = gst::Pipeline::with_name("playback");
         pipeline.add(&playbin).map_err(|e| e.to_string())?;
         self.watch_bus(&pipeline);
