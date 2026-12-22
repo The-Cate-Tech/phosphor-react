@@ -286,8 +286,23 @@ pub fn engine_test() -> i32 {
             println!("FAIL playback: {e}");
             fails += 1;
         } else {
-            let r = pump(3000, &eng, &events);
-            if eng.pull_preview().is_some() { println!("ok   test playback frames") } else { println!("FAIL no playback frames ({r:?})"); fails += 1 }
+            // Don't use pump() here: take_file_done() is still set from the
+            // test take, so pump() would return at once, before the first
+            // frame. Wait for a frame directly (up to 5 s).
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut got = false;
+            while !got && std::time::Instant::now() < end {
+                ctx.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                got = eng.pull_preview().is_some();
+            }
+            if got {
+                println!("ok   test playback frames")
+            } else {
+                let last = events.borrow_mut().pop_front();
+                println!("FAIL no playback frames (last event: {last:?})");
+                fails += 1
+            }
         }
         eng.shutdown();
     } else {

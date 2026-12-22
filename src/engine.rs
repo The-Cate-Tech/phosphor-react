@@ -181,6 +181,7 @@ impl Geo {
     }
 }
 
+#[derive(Debug)]
 pub enum Event {
     Error(String),
     Eos,
