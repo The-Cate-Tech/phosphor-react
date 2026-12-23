@@ -32,4 +32,9 @@ cp share/licenses/phosphor-react/* "$PREFIX/share/licenses/phosphor-react/"
 command -v gtk4-update-icon-cache >/dev/null && gtk4-update-icon-cache -q -t -f "$PREFIX/share/icons/hicolor" || true
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$PREFIX/share/applications" || true
 echo "Installed to $PREFIX. Run: phosphor-react"
+if ldd "$PREFIX/bin/phosphor-react" 2>/dev/null | grep -q "not found"; then
+    echo
+    echo "Some system libraries are missing. On Rocky / RHEL 10 install them with:"
+    echo "  sudo dnf install gtk4 libadwaita gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free pipewire-gstreamer"
+fi
 case ":$PATH:" in *":$PREFIX/bin:"*) ;; *) echo "Note: $PREFIX/bin is not on your PATH." ;; esac

@@ -58,6 +58,10 @@ cat > "$APPDIR/AppRun" <<'RUN'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
 export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+if ldd "$HERE/usr/bin/phosphor-react" 2>/dev/null | grep -q "not found"; then
+    echo "Phosphor React needs these from your system (Rocky / RHEL 10):" >&2
+    echo "  sudo dnf install gtk4 libadwaita gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free pipewire-gstreamer" >&2
+fi
 exec "$HERE/usr/bin/phosphor-react" "$@"
 RUN
 chmod +x "$APPDIR/AppRun"

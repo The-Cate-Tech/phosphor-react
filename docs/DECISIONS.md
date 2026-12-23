@@ -147,7 +147,8 @@ No "always on top" and no docking to a corner (Wayland apps can't place their
 own windows; use the window menu's "Always on Top" on GNOME/KDE). No global
 hotkeys in v0.1 (GNOME 47 on EL10 lacks the GlobalShortcuts portal). Mini mode
 shrinks the window to the controls instead. Shortcuts work while React has
-focus: Ctrl+R record/stop, Ctrl+T test, Alt+1…4 layouts.
+focus: Ctrl+R record/stop, Ctrl+T test, Alt+1…4 layouts, Ctrl+M mini mode,
+Ctrl+Q quit (saves first).
 
 ### 16. Layout switches never show a wrongly stretched camera (best effort)
 

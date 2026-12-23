@@ -39,4 +39,5 @@ Fixed before release (the 2026-12-23 test pass on Rocky 10, RHEL 10, Debian 13 a
 - The ready light says when the PC can't keep up, and shows in mini mode's status line
 - A typo in config.toml no longer wipes your settings (the file is kept as config.toml.broken)
 - Recordings folder can be changed in the app
-
+- Messages pop up over the preview, never over Record and Stop; mini mode has a shortcut (Ctrl+M) and shows the timer on the Stop button
+- The tarball installer and the AppImage say which system packages are missing

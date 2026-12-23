@@ -118,7 +118,7 @@ a decoder, recordings are still fine: the test plays sound only and says so.
 4. Press **Test**, talk, clap once. Listen to the playback; accept the sync fix.
 5. Press **Record** (Ctrl+R). Switch layouts as you go. **Stop** saves.
 
-Mini mode (header button) shrinks React to its controls while you work.
+Mini mode (header button or Ctrl+M) shrinks React to its controls while you work.
 Wayland doesn't let apps keep themselves on top; use your window menu's
 "Always on Top" if you want that.
 

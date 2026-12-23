@@ -271,7 +271,10 @@ pub fn build(app: &adw::Application) {
     left.set_margin_top(12);
     left.set_margin_bottom(6);
     left.set_hexpand(true);
-    left.append(&overlay);
+    // Toasts sit over the preview, never over Record and Stop.
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&overlay));
+    left.append(&toasts);
     left.append(&controls);
 
     // ---------- sidebar ----------
@@ -398,9 +401,6 @@ pub fn build(app: &adw::Application) {
     body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     body.append(&status);
 
-    let toasts = adw::ToastOverlay::new();
-    toasts.set_child(Some(&body));
-
     // ---------- header ----------
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&adw::WindowTitle::new(
@@ -418,13 +418,13 @@ pub fn build(app: &adw::Application) {
         .build();
     let mini_btn = gtk::ToggleButton::builder()
         .icon_name("view-restore-symbolic")
-        .tooltip_text("Mini mode: just the controls, so you can work while recording")
+        .tooltip_text("Mini mode: just the controls, so you can work while recording (Ctrl+M)")
         .build();
     header.pack_end(&menu_btn);
     header.pack_end(&mini_btn);
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&header);
-    tv.set_content(Some(&toasts));
+    tv.set_content(Some(&body));
 
     let win = adw::ApplicationWindow::builder()
         .application(app)
@@ -517,7 +517,7 @@ pub fn build(app: &adw::Application) {
     app_rc.refresh_encoders();
     app_rc.updating.set(false);
     app_rc.connect_signals(&lens_new, &lens_edit, &tune_btn, &folder_btn, &mini_btn);
-    app_rc.install_actions(app);
+    app_rc.install_actions(app, &mini_btn);
     app_rc.start_timers();
     app_rc.watch_devices();
     app_rc.restart_preview();
@@ -1129,7 +1129,7 @@ impl App {
         });
     }
 
-    fn install_actions(self: &Rc<Self>, app: &adw::Application) {
+    fn install_actions(self: &Rc<Self>, app: &adw::Application, mini_btn: &gtk::ToggleButton) {
         let add = |name: &str, f: Box<dyn Fn()>| {
             let act = gio::SimpleAction::new(name, None);
             act.connect_activate(move |_, _| f());
@@ -1143,6 +1143,8 @@ impl App {
         add("choose-screen", Box::new(move || a.pick_screen(false)));
         let a = self.clone();
         add("last-screen", Box::new(move || a.pick_screen(true)));
+        let m = mini_btn.clone();
+        add("mini", Box::new(move || m.set_active(!m.is_active())));
         let a = self.clone();
         add("quit", Box::new(move || a.ui.win.close()));
         let a = self.clone();
@@ -1161,6 +1163,7 @@ impl App {
         app.set_accels_for_action("app.record", &["<Control>r"]);
         app.set_accels_for_action("app.test", &["<Control>t"]);
         app.set_accels_for_action("app.quit", &["<Control>q"]);
+        app.set_accels_for_action("app.mini", &["<Control>m"]);
     }
 
     // ---------------- screen picker ----------------
