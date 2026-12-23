@@ -156,9 +156,15 @@ impl Config {
 
     pub fn output_dir(&self) -> PathBuf {
         self.output_dir.clone().unwrap_or_else(|| {
-            dirs::video_dir()
-                .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Videos"))
-                .join("PhosphorReact")
+            let home = dirs::home_dir().unwrap_or_default();
+            // In a Flatpak with no Videos folder set up on the PC, ~/Videos is
+            // a throwaway in-memory folder. The app's own data folder is kept.
+            let fallback = if crate::ui::in_flatpak() {
+                dirs::data_dir().unwrap_or(home)
+            } else {
+                home.join("Videos")
+            };
+            dirs::video_dir().unwrap_or(fallback).join("PhosphorReact")
         })
     }
 }

@@ -317,8 +317,10 @@ pub fn engine_test() -> i32 {
         } else {
             // Don't use pump() here: take_file_done() is still set from the
             // test take, so pump() would return at once, before the first
-            // frame. Wait for a frame directly (up to 5 s).
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            // frame. Wait for a frame directly. The limit is generous: on two
+            // cores busy with other work the first one took over 5 s.
+            let begun = std::time::Instant::now();
+            let end = begun + std::time::Duration::from_secs(30);
             let mut got = false;
             let mut missing = None;
             while !got && missing.is_none() && std::time::Instant::now() < end {
@@ -331,7 +333,7 @@ pub fn engine_test() -> i32 {
                 });
             }
             match (got, missing) {
-                (true, _) => println!("ok   test playback frames"),
+                (true, _) => println!("ok   test playback frames (first after {} ms)", begun.elapsed().as_millis()),
                 // No decoder on this machine: the app has to say so rather
                 // than show a blank picture, and this is how it finds out.
                 (false, Some(s)) if !can_play => {

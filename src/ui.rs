@@ -179,7 +179,7 @@ fn refill(list: &gtk::StringList, items: &[String]) {
     list.splice(0, list.n_items(), &refs);
 }
 
-fn in_flatpak() -> bool {
+pub fn in_flatpak() -> bool {
     std::path::Path::new("/.flatpak-info").exists()
 }
 
