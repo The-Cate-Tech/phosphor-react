@@ -23,6 +23,9 @@ mod ui;
 
 use adw::prelude::*;
 
+/// Shown under the name in the title bar and in About.
+pub const BYLINE: &str = "Dennis Godowsky, a.k.a. Cate-Tech";
+
 pub const APP_ID: &str = "io.github.the_cate_tech.PhosphorReact";
 
 fn main() -> std::process::ExitCode {

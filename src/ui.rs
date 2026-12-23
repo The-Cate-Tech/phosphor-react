@@ -18,13 +18,15 @@ use std::time::{Duration, Instant};
 use crate::config::{Config, LensProfile};
 use crate::devices::{self, Camera, Mic};
 use crate::encoders::{self, Codec, Quality};
-use crate::engine::{self, Engine, Event, Mode, Plan};
+use crate::engine::{self, Engine, Event, Mode, Part, Plan, Problem};
 use crate::layout::{Coverage, Layout};
 use crate::portal::ScreenShare;
 use crate::remux::{self, Target};
 use crate::sysload::{self, Cpu};
 use crate::theme::{Look, Themer};
 use crate::APP_ID;
+
+static QUIT_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const TEST_SECONDS: u32 = 10;
 const SNAPS: [f64; 6] = [1.25, 1.33, 1.5, 1.6, 1.8, 2.0];
@@ -56,6 +58,9 @@ struct Ui {
     lens_list: gtk::StringList,
     mirror_row: adw::SwitchRow,
     screen_row: adw::ActionRow,
+    last_screen_btn: gtk::Button,
+    folder_row: adw::ActionRow,
+    tune_row: adw::ActionRow,
     cursor_row: adw::SwitchRow,
     mic_row: adw::ComboRow,
     mic_list: gtk::StringList,
@@ -84,6 +89,38 @@ struct State {
     cpu: Cpu,
     last_frames: u64,
     clap_offer: Option<Result<crate::clap::ClapResult, crate::clap::ClapError>>,
+    /// Sources that failed since the last (re)start, left out of the preview.
+    lost: Vec<Part>,
+    /// Open the camera with GStreamer's own negotiation (the exact mode failed).
+    camera_loose: bool,
+    /// Keeps the PC awake and logged in while a take is running.
+    inhibit: Option<u32>,
+    free: Option<u64>,
+    last_dropped: u64,
+}
+
+impl State {
+    /// The remembered camera, if it's plugged in. USB devices can return as a
+    /// different /dev/videoN, so the name is enough when the path moved.
+    fn camera(&self) -> Option<&Camera> {
+        let path = self.cfg.camera_path.as_deref()?;
+        let name = self.cfg.camera_name.as_deref();
+        self.cameras
+            .iter()
+            .find(|c| c.path == path && name.is_none_or(|n| n == c.label))
+            .or_else(|| self.cameras.iter().find(|c| Some(c.label.as_str()) == name))
+    }
+
+    /// The mic to record: the one picked by hand if it's there, else Phosphor
+    /// Mic, else the first one. Never a mic after "None" was chosen.
+    fn mic(&self) -> Option<&Mic> {
+        let auto = || self.mics.iter().find(|m| m.is_phosphor()).or(self.mics.first());
+        match self.cfg.mic_choice.as_str() {
+            "none" => None,
+            "auto" => auto(),
+            n => self.mics.iter().find(|m| m.name == n).or_else(auto),
+        }
+    }
 }
 
 pub struct App {
@@ -95,6 +132,16 @@ pub struct App {
     gpu: Arc<AtomicI32>,
     /// True while lists are being refilled, so their "changed" handlers stay quiet.
     updating: Cell<bool>,
+    /// The desktop's screen picker is open.
+    picking: Cell<bool>,
+    /// The window was closed mid-take: finish saving, then really close.
+    closing: Cell<bool>,
+    /// Files still being saved or converted.
+    jobs: Cell<u32>,
+    /// Counts takes and shares, so a late timer can't act on the next one.
+    take: Cell<u64>,
+    share: Cell<u64>,
+    ticks: Cell<u32>,
     _themer: Themer,
     _monitor_watch: RefCell<Option<gst::bus::BusWatchGuard>>,
 }
@@ -128,6 +175,10 @@ fn refill(list: &gtk::StringList, items: &[String]) {
     list.splice(0, list.n_items(), &refs);
 }
 
+fn in_flatpak() -> bool {
+    std::path::Path::new("/.flatpak-info").exists()
+}
+
 fn human_minutes(min: u64) -> String {
     if min >= 120 {
         format!("{} h", min / 60)
@@ -136,7 +187,25 @@ fn human_minutes(min: u64) -> String {
     }
 }
 
+/// By command (RPM, tarball), or by its menu entry (AppImage, Flatpak).
+fn launch_phosphor_mic() -> bool {
+    use std::ffi::OsStr;
+    if glib::find_program_in_path("phosphor-mic").is_some() {
+        return gio::Subprocess::newv(&[OsStr::new("phosphor-mic")], gio::SubprocessFlags::NONE).is_ok();
+    }
+    gio::AppInfo::all()
+        .into_iter()
+        .find(|i| i.id().is_some_and(|id| id.contains("PhosphorMic")))
+        .is_some_and(|i| i.launch(&[], gio::AppLaunchContext::NONE).is_ok())
+}
+
 pub fn build(app: &adw::Application) {
+    // Started again while running: show the window that's there. A second one
+    // would fight over the camera.
+    if let Some(w) = app.windows().first() {
+        w.present();
+        return;
+    }
     let themer = Themer::install();
     themer.apply(Look::PhosphorModern);
     let cfg = Config::load();
@@ -228,11 +297,16 @@ pub fn build(app: &adw::Application) {
 
     let g_scr = adw::PreferencesGroup::builder().title("Screen").build();
     let screen_row = adw::ActionRow::builder()
-        .title("Screen or window")
+        .title("Source")
         .subtitle("Nothing picked yet")
         .build();
     let pick_btn = gtk::Button::with_label("Choose…");
     pick_btn.set_valign(gtk::Align::Center);
+    let last_screen_btn = gtk::Button::with_label("Last one");
+    last_screen_btn.set_tooltip_text(Some("Share the same screen or window as last time, without the picker"));
+    last_screen_btn.set_valign(gtk::Align::Center);
+    last_screen_btn.set_visible(cfg.screen_restore_token.is_some());
+    screen_row.add_suffix(&last_screen_btn);
     screen_row.add_suffix(&pick_btn);
     let cursor_row = adw::SwitchRow::builder().title("Show mouse pointer").build();
     g_scr.add(&screen_row);
@@ -290,6 +364,10 @@ pub fn build(app: &adw::Application) {
     let folder_btn = gtk::Button::from_icon_name("folder-open-symbolic");
     folder_btn.set_valign(gtk::Align::Center);
     folder_btn.add_css_class("flat");
+    folder_btn.set_tooltip_text(Some("Open the folder"));
+    let folder_change = gtk::Button::with_label("Change…");
+    folder_change.set_valign(gtk::Align::Center);
+    folder_row.add_suffix(&folder_change);
     folder_row.add_suffix(&folder_btn);
     for r in [&codec_row, &enc_row, &quality_row, &fps_row] {
         g_out.add(r);
@@ -325,6 +403,10 @@ pub fn build(app: &adw::Application) {
 
     // ---------- header ----------
     let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&adw::WindowTitle::new(
+        "Phosphor React",
+        &format!("{} · By {}", env!("CARGO_PKG_VERSION"), crate::BYLINE),
+    )));
     let menu = gio::Menu::new();
     menu.append(Some("Play last clip"), Some("app.play-last"));
     menu.append(Some("Open recordings folder"), Some("app.open-folder"));
@@ -379,6 +461,9 @@ pub fn build(app: &adw::Application) {
             lens_list,
             mirror_row: mirror_row.clone(),
             screen_row,
+            last_screen_btn: last_screen_btn.clone(),
+            folder_row,
+            tune_row,
             cursor_row: cursor_row.clone(),
             mic_row: mic_row.clone(),
             mic_list,
@@ -406,12 +491,23 @@ pub fn build(app: &adw::Application) {
             cpu: Cpu::default(),
             last_frames: 0,
             clap_offer: None,
+            lost: Vec::new(),
+            camera_loose: false,
+            inhibit: None,
+            free: None,
+            last_dropped: 0,
         }),
         engine: RefCell::new(engine),
         events,
         monitor,
         gpu: sysload::gpu_watch(),
         updating: Cell::new(true),
+        picking: Cell::new(false),
+        closing: Cell::new(false),
+        jobs: Cell::new(0),
+        take: Cell::new(0),
+        share: Cell::new(0),
+        ticks: Cell::new(0),
         _themer: themer,
         _monitor_watch: RefCell::new(None),
     });
@@ -420,18 +516,39 @@ pub fn build(app: &adw::Application) {
     app_rc.refresh_devices();
     app_rc.refresh_encoders();
     app_rc.updating.set(false);
-    app_rc.connect_signals(&pick_btn, &lens_new, &lens_edit, &tune_btn, &folder_btn, &mini_btn);
+    app_rc.connect_signals(&lens_new, &lens_edit, &tune_btn, &folder_btn, &mini_btn);
     app_rc.install_actions(app);
     app_rc.start_timers();
     app_rc.watch_devices();
     app_rc.restart_preview();
 
     let a = app_rc.clone();
-    win.connect_close_request(move |_| {
-        a.engine.borrow_mut().shutdown();
-        a.st.borrow().cfg.save();
-        glib::Propagation::Proceed
-    });
+    pick_btn.connect_clicked(move |_| a.pick_screen(false));
+    let a = app_rc.clone();
+    last_screen_btn.connect_clicked(move |_| a.pick_screen(true));
+    let a = app_rc.clone();
+    folder_change.connect_clicked(move |_| a.change_folder());
+
+    let a = app_rc.clone();
+    win.connect_close_request(move |_| a.close_request());
+    // Logout, `kill` or Ctrl+C in a terminal: finish the file first as well.
+    // The handler only raises a flag; the 30 Hz timer acts on it.
+    for sig in [1, 2, 15] {
+        unsafe extern "C" fn raise(_: glib::ffi::gpointer) -> glib::ffi::gboolean {
+            QUIT_ASKED.store(true, Ordering::Release);
+            glib::ffi::GTRUE
+        }
+        // GLib's own Unix-signal source (the Rust bindings no longer wrap it).
+        extern "C" {
+            fn g_unix_signal_add(
+                signum: std::ffi::c_int,
+                handler: glib::ffi::GSourceFunc,
+                data: glib::ffi::gpointer,
+            ) -> std::ffi::c_uint;
+        }
+        // SAFETY: registers a static function with no data on the main context.
+        unsafe { g_unix_signal_add(sig, Some(raise), std::ptr::null_mut()) };
+    }
     win.present();
 }
 
@@ -456,16 +573,24 @@ impl App {
         self.ui.toasts.add_toast(t);
     }
 
-    fn plan(&self) -> Plan {
+    /// What to capture right now. `preview` leaves out sources that just failed;
+    /// a recording never drops one silently.
+    fn plan(&self, preview: bool) -> Plan {
         let st = self.st.borrow();
         let c = &st.cfg;
+        let ok = |p: Part| !preview || !st.lost.contains(&p);
+        let cam = st.camera().filter(|_| ok(Part::Camera));
+        let fake = engine::fake_sources();
         Plan {
-            camera_path: c.camera_path.clone(),
+            camera_path: if fake { ok(Part::Camera).then(|| "fake".into()) } else { cam.map(|c| c.path.clone()) },
+            camera_mode: cam
+                .filter(|_| !st.camera_loose)
+                .and_then(|k| devices::best_mode(k.caps.as_ref()?, c.fps)),
             mirror: c.mirror,
             lens: c.lens().geom(),
             layout: Layout::from_id(&c.layout),
-            mic: c.mic.clone(),
-            desktop_audio: c.desktop_audio,
+            mic: st.mic().filter(|_| ok(Part::Mic)).map(|m| m.name.clone()),
+            desktop_audio: c.desktop_audio && ok(Part::Desktop),
             av_offset_ms: c.av_offset_ms,
             codec: Codec::from_id(&c.codec),
             encoder: c.encoder.clone(),
@@ -479,18 +604,118 @@ impl App {
         self.st.borrow().cfg.save();
     }
 
+    /// Start `mode`. Clears stale events, so nothing from the old pipeline is
+    /// taken for news about the new one.
+    fn start_engine(&self, mode: Mode, plan: &Plan) -> Result<(), Problem> {
+        let st = self.st.borrow();
+        let screen = st.screen.as_ref().filter(|_| mode != Mode::Preview || !st.lost.contains(&Part::Screen));
+        let r = self.engine.borrow_mut().start(mode, plan, screen);
+        self.events.borrow_mut().clear();
+        r
+    }
+
+    /// Something about the sources changed: forget old failures and try again.
     fn restart_preview(&self) {
-        if self.st.borrow().phase != Phase::Idle {
+        if !matches!(self.st.borrow().phase, Phase::Idle) || self.closing.get() {
             return;
         }
-        let plan = self.plan();
-        let st = self.st.borrow();
-        let res = self.engine.borrow_mut().start(Mode::Preview, &plan, st.screen.as_ref());
-        drop(st);
-        if let Err(e) = res {
-            self.toast(&e);
+        {
+            let mut st = self.st.borrow_mut();
+            st.lost.clear();
+            st.camera_loose = false;
         }
+        self.run_preview();
+    }
+
+    /// Bring the preview up with every source that works. One that won't start
+    /// is named and left out, instead of blanking everything.
+    fn run_preview(&self) {
+        loop {
+            let plan = self.plan(true);
+            let Err(p) = self.start_engine(Mode::Preview, &plan) else { break };
+            if !self.lose_source(&p, plan.camera_mode.is_some()) {
+                self.toast(&p.msg);
+                break;
+            }
+        }
+        // Show what signal the camera or capture card is sending.
+        let plan = self.plan(true);
+        let st = self.st.borrow();
+        self.ui.cam_row.set_subtitle(&match (&plan.camera_mode, st.lost.contains(&Part::Camera)) {
+            (_, true) => "Not working right now".to_string(),
+            (Some(m), _) => m.describe(),
+            _ => String::new(),
+        });
+        drop(st);
         self.update_buttons();
+    }
+
+    /// Note a failed source. False when that can't help (not a source, or
+    /// already left out).
+    fn lose_source(&self, p: &Problem, exact_mode: bool) -> bool {
+        let mut st = self.st.borrow_mut();
+        if !p.part.is_source() || st.lost.contains(&p.part) {
+            return false;
+        }
+        if p.part == Part::Camera && exact_mode && !st.camera_loose {
+            st.camera_loose = true; // once more, letting GStreamer negotiate
+            return true;
+        }
+        st.lost.push(p.part);
+        drop(st);
+        let busy = p.part == Part::Camera && p.msg.to_lowercase().contains("busy");
+        self.toast(&if busy {
+            "The camera is in use by another app.".to_string()
+        } else {
+            format!("{}: {}", p.part.label(), p.msg)
+        });
+        true
+    }
+
+    fn hold_awake(&self, on: bool) {
+        let Some(app) = self.ui.win.application() else { return };
+        let old = self.st.borrow_mut().inhibit.take();
+        if let Some(c) = old {
+            app.uninhibit(c);
+        }
+        if on {
+            let flags = gtk::ApplicationInhibitFlags::IDLE
+                | gtk::ApplicationInhibitFlags::SUSPEND
+                | gtk::ApplicationInhibitFlags::LOGOUT;
+            let c = app.inhibit(Some(&self.ui.win), flags, Some("Recording in Phosphor React"));
+            self.st.borrow_mut().inhibit = (c != 0).then_some(c);
+        }
+    }
+
+    fn close_request(self: &Rc<Self>) -> glib::Propagation {
+        let phase = self.st.borrow().phase.clone();
+        match phase {
+            Phase::Recording { .. } => {
+                self.closing.set(true);
+                self.toast("Saving the recording, then closing…");
+                self.toggle_record();
+                return glib::Propagation::Stop;
+            }
+            Phase::Finishing { test: false, .. } => {
+                self.closing.set(true);
+                return glib::Propagation::Stop;
+            }
+            _ if self.jobs.get() > 0 => {
+                self.closing.set(true);
+                self.toast("Finishing the file, then closing…");
+                return glib::Propagation::Stop;
+            }
+            Phase::Testing { path } | Phase::Finishing { path, .. } | Phase::PlayingTest { path } => {
+                self.engine.borrow_mut().shutdown();
+                let _ = std::fs::remove_file(path);
+            }
+            Phase::Idle => {}
+        }
+        self.hold_awake(false);
+        self.engine.borrow_mut().shutdown();
+        self.st.borrow_mut().screen = None;
+        self.save();
+        glib::Propagation::Proceed
     }
 
     fn load_widgets_from_config(&self) {
@@ -541,38 +766,48 @@ impl App {
         let cams = devices::cameras(&self.monitor);
         let mics = devices::mics(&self.monitor);
         let mut st = self.st.borrow_mut();
-        let mut cam_items = vec!["None".to_string()];
-        cam_items.extend(cams.iter().map(|c| format!("{} ({})", c.label, c.path)));
-        refill(&self.ui.cam_list, &cam_items);
-        let cam_sel = st
-            .cfg
-            .camera_path
-            .as_ref()
-            .and_then(|p| cams.iter().position(|c| &c.path == p))
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        self.ui.cam_row.set_selected(cam_sel as u32);
-        if cam_sel == 0 && st.cfg.camera_path.is_some() && !cams.is_empty() {
-            // Remembered camera is unplugged: keep the setting for when it returns.
-        }
-
-        let mut mic_items = vec!["None".to_string()];
-        mic_items.extend(mics.iter().map(|m| m.label.clone()));
-        refill(&self.ui.mic_list, &mic_items);
-        // Phosphor Mic wins when it's running and nothing else was chosen on purpose.
-        let phosphor = mics.iter().position(Mic::is_phosphor);
-        let chosen = st.cfg.mic.as_ref().and_then(|n| mics.iter().position(|m| &m.name == n));
-        let mic_sel = match (chosen, phosphor) {
-            (Some(i), _) => Some(i),
-            (None, Some(p)) => Some(p),
-            (None, None) => if mics.is_empty() { None } else { Some(0) },
-        };
-        if let Some(i) = mic_sel {
-            st.cfg.mic = Some(mics[i].name.clone());
-        }
-        self.ui.mic_row.set_selected(mic_sel.map(|i| i as u32 + 1).unwrap_or(0));
         st.cameras = cams;
         st.mics = mics;
+
+        // A remembered device that's unplugged stays in its list, marked, and
+        // comes back by itself.
+        let mut items = vec!["None".to_string()];
+        items.extend(st.cameras.iter().map(|c| format!("{} ({})", c.label, c.path)));
+        let found = st.camera().cloned();
+        let sel = match (&found, &st.cfg.camera_path) {
+            (Some(c), _) => st.cameras.iter().position(|x| x == c).map_or(0, |i| i + 1),
+            (None, Some(p)) => {
+                items.push(format!("{} (unplugged)", st.cfg.camera_name.as_deref().unwrap_or(p)));
+                items.len() - 1
+            }
+            (None, None) => 0,
+        };
+        if let Some(c) = found {
+            st.cfg.camera_path = Some(c.path);
+            st.cfg.camera_name = Some(c.label);
+        }
+        refill(&self.ui.cam_list, &items);
+        self.ui.cam_row.set_selected(sel as u32);
+
+        let auto = st.mics.iter().find(|m| m.is_phosphor()).or(st.mics.first()).map(|m| m.label.clone());
+        let mut items = vec![
+            format!("Automatic: {}", auto.unwrap_or_else(|| "no mic found".into())),
+            "None".to_string(),
+        ];
+        items.extend(st.mics.iter().map(|m| m.label.clone()));
+        let sel = match st.cfg.mic_choice.as_str() {
+            "auto" => 0,
+            "none" => 1,
+            n => match st.mics.iter().position(|m| m.name == n) {
+                Some(i) => i + 2,
+                None => {
+                    items.push("Your mic (unplugged)".into());
+                    items.len() - 1
+                }
+            },
+        };
+        refill(&self.ui.mic_list, &items);
+        self.ui.mic_row.set_selected(sel as u32);
         drop(st);
         self.updating.set(was);
     }
@@ -636,7 +871,13 @@ impl App {
                 self.ui.rec_pill.remove_css_class("live");
             }
         }
-        let busy = phase != Phase::Idle;
+        if self.picking.get() {
+            rb.set_sensitive(false);
+            tb.set_sensitive(false);
+        }
+        // The Tune button can't start a program outside a Flatpak sandbox.
+        self.ui.tune_row.set_visible(!in_flatpak());
+        let busy = phase != Phase::Idle || self.picking.get();
         // Sources can't change mid-take; layouts, lens and mirror can.
         for w in [
             self.ui.cam_row.upcast_ref::<gtk::Widget>(),
@@ -659,7 +900,6 @@ impl App {
 
     fn connect_signals(
         self: &Rc<Self>,
-        pick_btn: &gtk::Button,
         lens_new: &gtk::Button,
         lens_edit: &gtk::Button,
         tune_btn: &gtk::Button,
@@ -687,8 +927,15 @@ impl App {
                 return;
             }
             let i = r.selected() as usize;
-            let path = if i == 0 { None } else { a.st.borrow().cameras.get(i - 1).map(|c| c.path.clone()) };
-            a.st.borrow_mut().cfg.camera_path = path;
+            {
+                let mut st = a.st.borrow_mut();
+                let cam = if i == 0 { None } else { st.cameras.get(i - 1).cloned() };
+                if i > 0 && cam.is_none() {
+                    return; // the "(unplugged)" entry
+                }
+                st.cfg.camera_path = cam.as_ref().map(|c| c.path.clone());
+                st.cfg.camera_name = cam.map(|c| c.label);
+            }
             a.save();
             a.restart_preview();
         });
@@ -738,8 +985,16 @@ impl App {
                 return;
             }
             let i = r.selected() as usize;
-            let name = if i == 0 { None } else { a.st.borrow().mics.get(i - 1).map(|m| m.name.clone()) };
-            a.st.borrow_mut().cfg.mic = name;
+            {
+                let mut st = a.st.borrow_mut();
+                let choice = match i {
+                    0 => Some("auto".to_string()),
+                    1 => Some("none".to_string()),
+                    _ => st.mics.get(i - 2).map(|m| m.name.clone()),
+                };
+                let Some(choice) = choice else { return };
+                st.cfg.mic_choice = choice;
+            }
             a.save();
             a.restart_preview();
         });
@@ -833,9 +1088,6 @@ impl App {
         }
 
         let a = self.clone();
-        pick_btn.connect_clicked(move |_| a.pick_screen());
-
-        let a = self.clone();
         lens_new.connect_clicked(move |_| a.lens_dialog(None));
         let a = self.clone();
         lens_edit.connect_clicked(move |_| {
@@ -849,8 +1101,8 @@ impl App {
 
         let a = self.clone();
         tune_btn.connect_clicked(move |_| {
-            if std::process::Command::new("phosphor-mic").spawn().is_err() {
-                a.toast("Couldn't start Phosphor Mic. Is it installed and on your PATH?");
+            if !launch_phosphor_mic() {
+                a.toast("Couldn't start Phosphor Mic. Is it installed?");
             }
         });
 
@@ -888,6 +1140,12 @@ impl App {
         let a = self.clone();
         add("test", Box::new(move || a.toggle_test()));
         let a = self.clone();
+        add("choose-screen", Box::new(move || a.pick_screen(false)));
+        let a = self.clone();
+        add("last-screen", Box::new(move || a.pick_screen(true)));
+        let a = self.clone();
+        add("quit", Box::new(move || a.ui.win.close()));
+        let a = self.clone();
         add("play-last", Box::new(move || a.play_last()));
         let a = self.clone();
         add("open-folder", Box::new(move || a.open_folder()));
@@ -902,40 +1160,78 @@ impl App {
         }
         app.set_accels_for_action("app.record", &["<Control>r"]);
         app.set_accels_for_action("app.test", &["<Control>t"]);
+        app.set_accels_for_action("app.quit", &["<Control>q"]);
     }
 
     // ---------------- screen picker ----------------
 
-    fn pick_screen(self: &Rc<Self>) {
+    /// `last`: reuse the screen from last time (the portal's restore token).
+    /// Otherwise always open the picker; sending the token there would hand
+    /// back the same screen every time, with no way to choose another.
+    fn pick_screen(self: &Rc<Self>, last: bool) {
+        if self.picking.get() || self.st.borrow().phase != Phase::Idle {
+            return;
+        }
+        self.picking.set(true);
+        self.update_buttons();
         let (token, cursor) = {
             let st = self.st.borrow();
-            (st.cfg.screen_restore_token.clone(), st.cfg.show_cursor)
+            (st.cfg.screen_restore_token.clone().filter(|_| last), st.cfg.show_cursor)
         };
         let a = self.clone();
         glib::spawn_future_local(async move {
-            // Drop the old share first so the portal doesn't stack sessions.
-            a.engine.borrow_mut().shutdown();
-            a.st.borrow_mut().screen = None;
-            match crate::portal::pick(token, cursor).await {
+            let picked = crate::portal::pick(token, cursor).await;
+            a.picking.set(false);
+            match picked {
                 Ok(share) => {
+                    // Stop using the old share before dropping it.
+                    a.engine.borrow_mut().shutdown();
+                    let id = a.share.get() + 1;
+                    a.share.set(id);
                     let what = if share.is_window { "Window" } else { "Screen" };
                     let size = share.size.map(|(w, h)| format!(" · {w}×{h}")).unwrap_or_default();
                     a.ui.screen_row.set_subtitle(&format!("{what} picked{size}"));
-                    let mut st = a.st.borrow_mut();
-                    if share.restore_token.is_some() {
+                    a.ui.last_screen_btn.set_visible(false);
+                    let closed = share.closed();
+                    {
+                        let mut st = a.st.borrow_mut();
                         st.cfg.screen_restore_token = share.restore_token.clone();
+                        st.screen = Some(share);
+                        st.cfg.save();
                     }
-                    st.screen = Some(share);
-                    st.cfg.save();
+                    let b = Rc::downgrade(&a);
+                    glib::spawn_future_local(async move {
+                        closed.await;
+                        if let Some(b) = b.upgrade().filter(|b| b.share.get() == id) {
+                            b.screen_share_ended();
+                        }
+                    });
+                    a.restart_preview();
                 }
                 Err(e) => {
-                    // A stale restore token is the usual cause; forget it.
-                    a.st.borrow_mut().cfg.screen_restore_token = None;
+                    // The old share, if any, is still running.
+                    if last {
+                        a.st.borrow_mut().cfg.screen_restore_token = None;
+                        a.ui.last_screen_btn.set_visible(false);
+                    }
                     a.toast(&e);
                 }
             }
-            a.restart_preview();
+            a.update_buttons();
         });
+    }
+
+    /// The desktop's Stop button was pressed, or the shared window closed.
+    fn screen_share_ended(&self) {
+        self.st.borrow_mut().screen = None;
+        self.ui.screen_row.set_subtitle("Sharing ended. Choose again.");
+        self.ui.last_screen_btn.set_visible(self.st.borrow().cfg.screen_restore_token.is_some());
+        if self.st.borrow().phase == Phase::Idle {
+            self.toast("The desktop stopped sharing the screen.");
+            self.restart_preview();
+        } else {
+            self.toast("The screen stopped sharing. Still recording everything else.");
+        }
     }
 
     // ---------------- record / test ----------------
@@ -949,7 +1245,41 @@ impl App {
         format!("React_{stamp}_{}-{}_{}.mkv", codec.tag(), enc.replace(' ', ""), q)
     }
 
+    fn start_failed(&self, e: Problem, path: PathBuf) {
+        let _ = std::fs::remove_file(path);
+        self.toast(&match e.part {
+            Part::Core => e.msg,
+            p => format!("Not recording. {}: {}", p.label(), e.msg),
+        });
+        self.restart_preview();
+    }
+
+    /// The encoder is installed but won't run here. On Auto, move on to the
+    /// next one. True if there is one to try.
+    fn next_encoder(&self) -> bool {
+        let (codec, choice) = {
+            let st = self.st.borrow();
+            (Codec::from_id(&st.cfg.codec), st.cfg.encoder.clone())
+        };
+        let Some(bad) = self.engine.borrow().encoder else { return false };
+        if choice != "auto" {
+            self.toast(&format!("{} couldn't start here. Set Encoder to Auto or pick another.", bad.short));
+            return false;
+        }
+        encoders::mark_broken(bad.element);
+        match encoders::pick(codec, "auto") {
+            Some(n) if n.element != bad.element => {
+                self.toast(&format!("{} couldn't start here. Switched to {}; press Record again.", bad.short, n.short));
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn toggle_record(self: &Rc<Self>) {
+        if self.picking.get() {
+            return;
+        }
         let phase = self.st.borrow().phase.clone();
         match phase {
             Phase::Idle => {
@@ -964,19 +1294,13 @@ impl App {
                     return;
                 }
                 let path = dir.join(self.file_name());
-                let plan = self.plan();
-                let res = {
-                    let st = self.st.borrow();
-                    self.engine.borrow_mut().start(Mode::Record(path.clone()), &plan, st.screen.as_ref())
-                };
-                match res {
+                match self.start_engine(Mode::Record(path.clone()), &self.plan(false)) {
                     Ok(()) => {
+                        self.take.set(self.take.get() + 1);
                         self.st.borrow_mut().phase = Phase::Recording { started: Instant::now(), path };
+                        self.hold_awake(true);
                     }
-                    Err(e) => {
-                        self.toast(&e);
-                        self.restart_preview();
-                    }
+                    Err(e) => self.start_failed(e, path),
                 }
                 self.update_buttons();
             }
@@ -991,6 +1315,9 @@ impl App {
     }
 
     fn toggle_test(self: &Rc<Self>) {
+        if self.picking.get() {
+            return;
+        }
         let phase = self.st.borrow().phase.clone();
         match phase {
             Phase::Idle => {
@@ -1003,26 +1330,22 @@ impl App {
                 let _ = std::fs::create_dir_all(&dir);
                 let path = dir.join("test-take.mkv");
                 let _ = std::fs::remove_file(&path);
-                let plan = self.plan();
-                let res = {
-                    let st = self.st.borrow();
-                    self.engine.borrow_mut().start(Mode::Test(path.clone()), &plan, st.screen.as_ref())
-                };
-                match res {
+                match self.start_engine(Mode::Test(path.clone()), &self.plan(false)) {
                     Ok(()) => {
+                        let take = self.take.get() + 1;
+                        self.take.set(take);
                         self.st.borrow_mut().phase = Phase::Testing { path };
+                        self.hold_awake(true);
                         self.toast("Test take: talk normally, and clap once where the camera sees your hands.");
                         let a = self.clone();
                         glib::timeout_add_local_once(Duration::from_secs(TEST_SECONDS as u64), move || {
-                            if matches!(a.st.borrow().phase, Phase::Testing { .. }) {
+                            // Stopped early and tested again? This timer isn't for that take.
+                            if a.take.get() == take && matches!(a.st.borrow().phase, Phase::Testing { .. }) {
                                 a.toggle_test();
                             }
                         });
                     }
-                    Err(e) => {
-                        self.toast(&e);
-                        self.restart_preview();
-                    }
+                    Err(e) => self.start_failed(e, path),
                 }
                 self.update_buttons();
             }
@@ -1039,15 +1362,39 @@ impl App {
         }
     }
 
-    /// If EOS never arrives (a source hung), stop anyway: MKV is readable
-    /// up to the last written cluster.
+    /// If the file never finishes (a source hung), stop anyway: MKV is readable
+    /// up to the last written cluster. A slow encoder that's still writing gets
+    /// all the time it needs.
     fn finish_watchdog(self: &Rc<Self>) {
         let a = self.clone();
-        glib::timeout_add_local_once(Duration::from_secs(8), move || {
-            if matches!(a.st.borrow().phase, Phase::Finishing { .. }) {
-                a.events.borrow_mut().push_back(Event::Eos);
+        let take = self.take.get();
+        let (mut size, mut still) = (0, 0);
+        glib::timeout_add_local(Duration::from_secs(1), move || {
+            let Phase::Finishing { path, .. } = a.st.borrow().phase.clone() else {
+                return glib::ControlFlow::Break;
+            };
+            if a.take.get() != take {
+                return glib::ControlFlow::Break;
             }
+            let now = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            still = if now == size { still + 1 } else { 0 };
+            size = now;
+            if still >= 8 {
+                a.events.borrow_mut().push_back(Event::Eos);
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
         });
+    }
+
+    /// A take ended, well or badly: free everything and go back to preview.
+    fn take_over(&self) {
+        self.engine.borrow_mut().shutdown();
+        self.events.borrow_mut().clear();
+        self.hold_awake(false);
+        self.st.borrow_mut().phase = Phase::Idle;
+        self.update_buttons();
+        self.restart_preview();
     }
 
     fn handle_events(self: &Rc<Self>) {
@@ -1060,16 +1407,14 @@ impl App {
             let phase = self.st.borrow().phase.clone();
             match (ev, phase) {
                 (Event::Eos, Phase::Finishing { path, test: false }) => {
-                    self.engine.borrow_mut().shutdown();
-                    self.st.borrow_mut().phase = Phase::Idle;
-                    self.update_buttons();
-                    self.restart_preview();
+                    self.take_over();
                     self.post_process(path);
                 }
                 (Event::Eos, Phase::Finishing { path, test: true }) => {
                     let clap = self.engine.borrow().clap_result();
                     self.st.borrow_mut().clap_offer = Some(clap);
                     let r = self.engine.borrow_mut().play_file(&path);
+                    self.events.borrow_mut().clear();
                     match r {
                         Ok(()) => self.st.borrow_mut().phase = Phase::PlayingTest { path },
                         Err(e) => {
@@ -1084,40 +1429,70 @@ impl App {
                     eprintln!("phosphor-react: can't show the test take: missing {what}");
                     self.toast_no_playback();
                 }
-                (Event::Error(e), phase) => {
-                    eprintln!("phosphor-react: {e}");
-                    match phase {
-                        Phase::Recording { path, .. } | Phase::Finishing { path, test: false } => {
-                            self.toast(&format!("Recording stopped: {e}"));
-                            self.engine.borrow_mut().shutdown();
-                            self.st.borrow_mut().phase = Phase::Idle;
-                            self.update_buttons();
-                            self.restart_preview();
-                            if path.exists() {
-                                self.post_process(path);
-                            }
+                (Event::Error(p), Phase::Idle) => {
+                    // The rest of the preview is still running unless the core
+                    // broke. A camera gets one more try with looser settings.
+                    let exact = self.plan(true).camera_mode.is_some();
+                    if p.part.is_source() {
+                        if self.lose_source(&p, exact) {
+                            self.run_preview();
                         }
-                        Phase::Idle => {
-                            self.toast(&e);
-                            self.engine.borrow_mut().shutdown();
-                        }
-                        Phase::Testing { path } | Phase::Finishing { path, test: true } | Phase::PlayingTest { path } => {
-                            self.toast(&e);
-                            self.end_test_playback(path);
-                        }
+                    } else {
+                        self.toast(&p.msg);
+                        self.engine.borrow_mut().shutdown();
                     }
+                }
+                // A source died mid-take (cable pulled, app closed): keep the
+                // recording going with what's left.
+                (Event::Error(p), Phase::Recording { .. } | Phase::Testing { .. } | Phase::Finishing { .. })
+                    if p.part.is_source() =>
+                {
+                    let mut st = self.st.borrow_mut();
+                    if !st.lost.contains(&p.part) {
+                        st.lost.push(p.part);
+                    }
+                    drop(st);
+                    self.engine.borrow().hide(p.part);
+                    self.toast(&format!("{} lost. Still recording everything else.", p.part.label()));
+                }
+                (Event::Error(p), Phase::Recording { path, .. } | Phase::Finishing { path, test: false }) => {
+                    let empty = self.engine.borrow().stats.encoded_frames.load(Ordering::Relaxed) == 0;
+                    if !(p.part == Part::Encoder && empty && self.next_encoder()) {
+                        self.toast(&format!("Recording stopped: {}", p.msg));
+                    }
+                    self.take_over();
+                    if empty {
+                        let _ = std::fs::remove_file(&path);
+                        self.finish_closing();
+                    } else {
+                        self.post_process(path);
+                    }
+                }
+                (Event::Error(p), Phase::Testing { path } | Phase::Finishing { path, test: true }) => {
+                    if !(p.part == Part::Encoder && self.next_encoder()) {
+                        self.toast(&p.msg);
+                    }
+                    self.end_test_playback(path);
+                }
+                (Event::Error(p), Phase::PlayingTest { path }) => {
+                    self.toast(&p.msg);
+                    self.end_test_playback(path);
                 }
                 _ => {}
             }
         }
     }
 
+    /// The window was closed during a take; everything is saved now.
+    fn finish_closing(&self) {
+        if self.closing.get() && self.jobs.get() == 0 {
+            self.ui.win.close();
+        }
+    }
+
     fn end_test_playback(self: &Rc<Self>, path: PathBuf) {
-        self.engine.borrow_mut().shutdown();
+        self.take_over();
         let _ = std::fs::remove_file(&path);
-        self.st.borrow_mut().phase = Phase::Idle;
-        self.update_buttons();
-        self.restart_preview();
         let offer = self.st.borrow_mut().clap_offer.take();
         match offer {
             Some(Ok(r)) => self.offer_offset(r.offset_ms),
@@ -1155,6 +1530,10 @@ impl App {
             (c.mov_master, c.also_mp4)
         };
         let a = self.clone();
+        self.jobs.set(self.jobs.get() + 1);
+        if mov || mp4 {
+            self.toast("Converting the recording (no re-encode)…");
+        }
         glib::spawn_future_local(async move {
             let mut master = mkv.clone();
             let mut notes: Vec<String> = Vec::new();
@@ -1190,6 +1569,27 @@ impl App {
             t.set_action_name(Some("app.play-last"));
             t.set_timeout(10);
             a.ui.toasts.add_toast(t);
+            a.jobs.set(a.jobs.get() - 1);
+            a.finish_closing();
+        });
+    }
+
+    fn change_folder(self: &Rc<Self>) {
+        let d = gtk::FileDialog::builder().title("Where to save recordings").build();
+        let dir = self.st.borrow().cfg.output_dir();
+        if dir.is_dir() {
+            d.set_initial_folder(Some(&gio::File::for_path(dir)));
+        }
+        let a = self.clone();
+        d.select_folder(Some(&self.ui.win), gio::Cancellable::NONE, move |r| {
+            let Some(p) = r.ok().and_then(|f| f.path()) else { return };
+            a.ui.folder_row.set_subtitle(&glib::markup_escape_text(&p.to_string_lossy()));
+            {
+                let mut st = a.st.borrow_mut();
+                st.cfg.output_dir = Some(p);
+                st.free = None;
+            }
+            a.save();
         });
     }
 
@@ -1221,6 +1621,9 @@ impl App {
         // Preview frames + engine events, ~30 Hz.
         let a = self.clone();
         glib::timeout_add_local(Duration::from_millis(33), move || {
+            if QUIT_ASKED.swap(false, Ordering::AcqRel) {
+                a.ui.win.close();
+            }
             a.handle_events();
             if let Some((w, h, stride, bytes)) = a.engine.borrow().pull_preview() {
                 let tex = gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8, &bytes, stride);
@@ -1240,9 +1643,13 @@ impl App {
         });
     }
 
+    /// Free space where recordings go. Only looks: the folder is made when
+    /// something is recorded.
     fn free_bytes(&self) -> Option<u64> {
-        let dir = self.st.borrow().cfg.output_dir();
-        let _ = std::fs::create_dir_all(&dir);
+        let mut dir = self.st.borrow().cfg.output_dir();
+        while !dir.exists() {
+            dir = dir.parent()?.to_path_buf();
+        }
         gio::File::for_path(&dir)
             .query_filesystem_info("filesystem::free", gio::Cancellable::NONE)
             .ok()
@@ -1250,6 +1657,13 @@ impl App {
     }
 
     fn tick(&self) {
+        // Every few seconds is plenty, and kinder to a network folder.
+        let n = self.ticks.get();
+        self.ticks.set(n + 1);
+        if n % 5 == 0 || self.st.borrow().free.is_none() {
+            let f = self.free_bytes();
+            self.st.borrow_mut().free = f;
+        }
         let stats = self.engine.borrow().stats.clone();
         let now = engine::now_ms();
         let mut st = self.st.borrow_mut();
@@ -1259,6 +1673,8 @@ impl App {
             Phase::Recording { started, .. } => {
                 let s = started.elapsed().as_secs();
                 self.ui.rec_pill.set_label(&format!("● REC {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60));
+                // On the button too: mini mode hides the preview and its timer.
+                self.ui.record_btn.set_label(&format!("■ Stop {}:{:02}", s / 60, s % 60));
             }
             Phase::Testing { .. } => self.ui.rec_pill.set_label("● TEST TAKE"),
             _ => {}
@@ -1280,10 +1696,12 @@ impl App {
             .map(|e| format!("{} · {} ({})", codec.label(), e.short, e.runs_on))
             .unwrap_or_else(|| format!("{} · no encoder", codec.label()));
         let kbps = Quality::from_id(&st.cfg.quality).kbps(codec, st.cfg.fps) as u64;
-        let tracks = if st.cfg.separate_tracks && st.cfg.desktop_audio && st.cfg.mic.is_some() { 2 } else { 1 };
+        let tracks = if st.cfg.separate_tracks && st.cfg.desktop_audio && st.mic().is_some() { 2 } else { 1 };
         let bytes_per_min = (kbps + 2304 * tracks) * 1000 / 8 * 60;
+        let new_drops = dropped.saturating_sub(st.last_dropped);
+        st.last_dropped = dropped;
+        let free = st.free;
         drop(st);
-        let free = self.free_bytes();
         let st = self.st.borrow();
         let remain = free.map(|f| human_minutes(f / bytes_per_min.max(1))).unwrap_or("?".into());
         let recording = !matches!(st.phase, Phase::Idle | Phase::PlayingTest { .. });
@@ -1292,34 +1710,42 @@ impl App {
         } else {
             String::new()
         };
-        self.ui.status.set_label(&format!(
-            "{enc_label}{live} · CPU {cpu} · GPU {gpu} · {remain} left on disk"
-        ));
-
         // --- ready light
         let mut bad: Vec<String> = Vec::new();
         let mut warn: Vec<String> = Vec::new();
         if enc.is_none() {
             bad.push(format!("No {} encoder (see Diagnostics)", codec.label()));
         }
-        if st.cfg.camera_path.is_some() {
+        let layout = Layout::from_id(&st.cfg.layout);
+        for p in &st.lost {
+            bad.push(format!("{} lost", p.label()));
+        }
+        if st.cfg.camera_path.is_some() && !st.lost.contains(&Part::Camera) {
             let last = stats.last_camera_ms.load(Ordering::Relaxed);
-            if last == 0 || now.saturating_sub(last) > 2000 {
+            if st.camera().is_none() {
+                bad.push("Camera unplugged".into());
+            } else if (last == 0 || now.saturating_sub(last) > 2000) && !matches!(st.phase, Phase::PlayingTest { .. }) {
                 bad.push("Camera: no signal".into());
             }
-            let lens = st.cfg.lens();
-            if lens.squeeze > 1.0 {
-                // Fine, just make it visible.
-            }
+        } else if st.cfg.camera_path.is_none() {
+            warn.push("No camera".into());
         }
-        let layout = Layout::from_id(&st.cfg.layout);
         if st.screen.is_none() && layout != Layout::Cam {
             warn.push("No screen picked".into());
         }
-        match st.cfg.mic.as_deref() {
+        match st.mic() {
             None => warn.push("No mic".into()),
-            Some(n) if n != devices::PHOSPHOR_MIC_NODE => warn.push("Mic isn't Phosphor Mic".into()),
+            Some(m) if !m.is_phosphor() => warn.push("Mic isn't Phosphor Mic".into()),
             _ => {}
+        }
+        if let Phase::Recording { started, .. } = &st.phase {
+            if started.elapsed().as_secs() > 6 && frames == 0 {
+                bad.push("Nothing is being recorded".into());
+            } else if new_drops > 0 || (started.elapsed().as_secs() > 5 && (fps as i32) < st.cfg.fps * 8 / 10) {
+                // Slow encoding shows up as too few frames a second, whether or
+                // not a queue overflowed.
+                bad.push(format!("Only {fps} fps: this PC can't keep up. Try another encoder or Compact"));
+            }
         }
         if now.saturating_sub(stats.last_clip_ms.load(Ordering::Relaxed)) < 3000 {
             bad.push("Clipping: turn the mic down".into());
@@ -1341,8 +1767,16 @@ impl App {
             r.set_label(&format!("● {}", warn.join(" · ")));
         } else {
             r.add_css_class("ready-ok");
-            r.set_label("● Ready");
+            r.set_label(if recording { "● All good" } else { "● Ready" });
         }
+        let mini = !self.ui.preview_area.is_visible();
+        let trouble = match bad.is_empty() {
+            false if mini => format!("{} · ", bad.join(" · ")),
+            _ => String::new(),
+        };
+        self.ui.status.set_label(&format!(
+            "{trouble}{enc_label}{live} · CPU {cpu} · GPU {gpu} · {remain} left on disk"
+        ));
         if st.phase == Phase::Idle {
             if bad.is_empty() && warn.is_empty() {
                 self.ui.record_btn.add_css_class("suggested-action");
@@ -1364,11 +1798,15 @@ impl App {
                     // Let both providers settle, then refill the lists once.
                     let a2 = a.clone();
                     glib::timeout_add_local_once(Duration::from_millis(400), move || {
-                        let before = a2.st.borrow().cfg.mic.clone();
-                        let cam_before = a2.st.borrow().cameras.clone();
+                        // Only what's in use matters: other gadgets coming and
+                        // going shouldn't blink the preview.
+                        let used = |a: &App| {
+                            let st = a.st.borrow();
+                            (st.camera().map(|c| c.path.clone()), st.mic().map(|m| m.name.clone()))
+                        };
+                        let before = used(&a2);
                         a2.refresh_devices();
-                        let changed = before != a2.st.borrow().cfg.mic || cam_before != a2.st.borrow().cameras;
-                        if changed && a2.st.borrow().phase == Phase::Idle {
+                        if before != used(&a2) || !a2.st.borrow().lost.is_empty() {
                             a2.restart_preview();
                         }
                     });
@@ -1473,6 +1911,10 @@ impl App {
             {
                 let mut st = a.st.borrow_mut();
                 let key = old_name.clone().unwrap_or(n.clone());
+                if key != n {
+                    // Renamed onto another profile's name: replace that one.
+                    st.cfg.lenses.retain(|l| l.name != n);
+                }
                 if let Some(slot) = st.cfg.lenses.iter_mut().find(|l| l.name == key) {
                     *slot = prof.clone();
                 } else {
@@ -1552,7 +1994,7 @@ impl App {
         let about = adw::AboutDialog::builder()
             .application_name("Phosphor React")
             .application_icon(APP_ID)
-            .developer_name("Dennis Walter Godowsky")
+            .developer_name(crate::BYLINE)
             .version(env!("CARGO_PKG_VERSION"))
             .license_type(gtk::License::Gpl30)
             .copyright("© 2026 Dennis Walter Godowsky")

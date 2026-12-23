@@ -197,3 +197,65 @@ never installs a codec (#6). A Flatpak would run on the Flatpak runtime's own
 GStreamer instead of Rocky's, so the encoders and decoders installed on the PC
 would not be the ones it uses; that is the opposite of how React works, and NVENC
 and capture cards inside the sandbox are untested. Revisit if someone needs it.
+
+### 22. A Flatpak after all, with its limits stated
+
+Dennis, 2026-12-22: ship RPM, AppImage, Flatpak and tarball. This reverses the
+"no Flatpak" half of #21; the RPM stays the primary package.
+What is different in the Flatpak, said plainly in the README:
+- It uses the GNOME runtime's GStreamer and codecs, not the ones installed on
+  the PC. Diagnostics inside the Flatpak shows what that runtime has.
+- Cameras and capture cards are opened directly (V4L2), which needs
+  `--device=all`; Flatpak has no narrower permission. So the sandbox does not
+  protect devices. No network permission is granted.
+- The "Tune" button is hidden (a sandboxed app can't start Phosphor Mic); the
+  Phosphor Mic source is still picked automatically.
+- The GPU-load readout is blank on NVIDIA (no nvidia-smi in the sandbox).
+Still nothing bundled by this project (#6): codecs come from the runtime and
+its extensions, which Flatpak downloads from Flathub, not from us.
+
+### 23. Losing a source never stops a recording
+
+Every pipeline error is traced to a part (camera, screen, mic, desktop audio,
+encoder, file). A source that fails during a take is blanked and named in the
+ready light, and the take goes on. In preview the source is left out and the
+rest keeps running; any device change tries it again. Only the encoder or the
+file failing stops a recording, and what was written is kept.
+*Why:* a pulled HDMI cable or a closed shared window used to end the take.
+
+### 24. Closing means "save, then close"
+
+Closing the window, Ctrl+Q, logout, SIGTERM and Ctrl+C all stop the recording
+cleanly, wait for the file (and any MOV/MP4 copy), then exit. The session is
+inhibited from idling, suspending or logging out while a take runs.
+
+### 25. Microphone: Automatic, None, or one picked by hand
+
+"Automatic" means Phosphor Mic when it runs, else the first mic, re-evaluated
+whenever devices change. A hand-picked or remembered device that is unplugged
+stays selected and returns by itself. The same goes for the camera, which is
+remembered by name as well as by /dev path.
+*Why:* 0.1.0-dev saved whatever mic was present at launch as "the choice", so
+Phosphor Mic was never preferred again and "None" didn't stick.
+
+### 26. The camera mode is chosen, not negotiated
+
+React reads the modes the driver lists and opens one exact mode: 23 fps or
+more first, then 1080p, then the chosen frame rate, then raw over MJPEG. MJPEG
+uses the plain CPU decoder. If that mode fails, it retries once letting
+GStreamer negotiate. The camera row shows the mode ("1920×1080 · 60 fps").
+*Why:* "prefer raw 1080p" picked 5 fps on common webcams, and auto-plugged
+hardware JPEG decoders can hand over GPU memory the compositor can't read.
+
+### 27. Name, version and byline in the title bar
+
+The title bar reads "Phosphor React" with "0.1.0 · By Dennis Godowsky, a.k.a.
+Cate-Tech" under it, small, on every window state including mini mode. About
+shows the same byline. (Dennis, 2026-12-22.)
+
+### 28. "Choose…" always asks; "Last one" restores
+
+The portal's restore token is sent only by the "Last one" button (shown when a
+token exists and nothing is shared). Sending it from "Choose…" made the
+desktop return the previous screen without showing its picker.
+

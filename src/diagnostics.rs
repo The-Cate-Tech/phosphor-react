@@ -16,7 +16,8 @@ const ELEMENTS: &[(&str, &str, bool)] = &[
     ("videobox", "camera framing / desqueeze", true),
     ("videoflip", "mirror", true),
     ("v4l2src", "cameras and capture cards", true),
-    ("decodebin", "MJPEG capture cards", true),
+    ("jpegdec", "MJPEG webcams and capture cards", true),
+    ("decodebin", "cameras with unusual formats", false),
     ("pipewiresrc", "screen capture (gstreamer1-plugin-pipewire / pipewire-gstreamer)", true),
     ("pulsesrc", "mic and desktop audio via pipewire-pulse", false),
     ("level", "audio meters", true),
@@ -184,6 +185,7 @@ pub fn engine_test() -> i32 {
     let codec = if encoders::pick(Codec::H264, "auto").is_some() { Codec::H264 } else { Codec::Av1 };
     let plan = Plan {
         camera_path: Some("/dev/video-fake".into()),
+        camera_mode: None,
         mirror: true,
         lens: LensGeom { squeeze: 1.6, ..Default::default() },
         layout: Layout::React,
@@ -209,7 +211,7 @@ pub fn engine_test() -> i32 {
             if let Some(e) = events.borrow_mut().pop_front() {
                 return Some(match e {
                     Event::Eos => Ok(()),
-                    Event::Error(s) => Err(s),
+                    Event::Error(s) => Err(s.msg),
                     Event::MissingPlugin(s) => Err(format!("missing plugin: {s}")),
                 });
             }
@@ -221,7 +223,7 @@ pub fn engine_test() -> i32 {
 
     // Preview
     if let Err(e) = eng.start(Mode::Preview, &plan, None) {
-        println!("FAIL preview start: {e}");
+        println!("FAIL preview start: {e:?}");
         return 1;
     }
     if let Some(Err(e)) = pump(1500, &eng, &events) {
@@ -241,7 +243,7 @@ pub fn engine_test() -> i32 {
     let dwell: u64 = 1500;
     let mkv = dir.join("rec.mkv");
     if let Err(e) = eng.start(Mode::Record(mkv.clone()), &plan, None) {
-        println!("FAIL record start: {e}");
+        println!("FAIL record start: {e:?}");
         return 1;
     }
     for l in [Layout::Demo, Layout::Cam, Layout::Split, Layout::React] {
@@ -358,6 +360,7 @@ pub fn layout_shots(dir: &Path) -> i32 {
     let mut eng = Engine::new(Rc::new(|_| {}));
     let plan = Plan {
         camera_path: Some("/dev/video-fake".into()),
+        camera_mode: None,
         mirror: false,
         lens: LensGeom { squeeze: 1.6, ..Default::default() },
         layout: Layout::React,
@@ -371,7 +374,7 @@ pub fn layout_shots(dir: &Path) -> i32 {
         separate_tracks: false,
     };
     if let Err(e) = eng.start(Mode::Preview, &plan, None) {
-        println!("FAIL {e}");
+        println!("FAIL {e:?}");
         return 1;
     }
     let _ = std::fs::create_dir_all(dir);

@@ -40,6 +40,8 @@ impl LensProfile {
 pub struct Config {
     pub layout: String,
     pub camera_path: Option<String>,
+    /// The camera's name: USB devices can come back as a different /dev/videoN.
+    pub camera_name: Option<String>,
     pub mirror: bool,
     pub lens: String,
     pub lenses: Vec<LensProfile>,
@@ -47,8 +49,9 @@ pub struct Config {
     /// Portal restore token, so the same screen/window comes back without a
     /// picker where the desktop allows it.
     pub screen_restore_token: Option<String>,
-    /// Mic node name ("phosphor_mic" for Phosphor Mic).
-    pub mic: Option<String>,
+    /// "auto" (Phosphor Mic when it runs, else the first mic), "none", or a
+    /// node name picked by hand.
+    pub mic_choice: String,
     pub desktop_audio: bool,
     /// Positive: delay the mic. Negative: delay the camera.
     pub av_offset_ms: i64,
@@ -71,12 +74,13 @@ impl Default for Config {
         Config {
             layout: "react".into(),
             camera_path: None,
+            camera_name: None,
             mirror: false,
             lens: LensProfile::spherical().name,
             lenses: vec![LensProfile::spherical()],
             show_cursor: true,
             screen_restore_token: None,
-            mic: None,
+            mic_choice: "auto".into(),
             desktop_audio: true,
             av_offset_ms: 0,
             codec: "h264".into(),
@@ -100,10 +104,25 @@ impl Config {
     }
 
     pub fn load() -> Config {
-        let mut c: Config = std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default();
+        let path = Self::path();
+        let mut c: Config = match std::fs::read_to_string(&path) {
+            Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
+                // Hand-edited with a typo: keep their file (lens profiles!)
+                // instead of silently overwriting it with defaults.
+                let kept = path.with_extension("toml.broken");
+                let _ = std::fs::rename(&path, &kept);
+                eprintln!("phosphor-react: can't read settings, kept as {}: {e}", kept.display());
+                Config::default()
+            }),
+            Err(_) => Config::default(),
+        };
+        for l in &mut c.lenses {
+            if !l.squeeze.is_finite() {
+                l.squeeze = 1.0;
+            }
+            l.squeeze = l.squeeze.clamp(1.0, 2.0);
+        }
+        c.av_offset_ms = c.av_offset_ms.clamp(-500, 500);
         if !c.lenses.iter().any(|l| l.squeeze == 1.0 && !l.already_desqueezed) {
             c.lenses.insert(0, LensProfile::spherical());
         }
@@ -119,7 +138,11 @@ impl Config {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(s) = toml::to_string_pretty(self) {
-            let _ = std::fs::write(&p, s);
+            // Write beside it and swap, so a crash can't leave half a file.
+            let tmp = p.with_extension("toml.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
         }
     }
 

@@ -19,6 +19,17 @@ work on Rocky 10 and are in [TESTING.md](TESTING.md).
 - **Phosphor bus hooks**, so Phosphor can start, stop and mark takes.
 - **A GPU compositor**, to lower CPU use with the camera and desktop together.
 
+## Ideas from the 2026-12-23 test pass (not decided)
+
+- Pause and resume; a "mark this moment" key that writes chapter marks
+- Countdown before recording; auto-stop after a set time
+- Camera controls (exposure, white balance, focus) for webcams
+- A second audio input (e.g. the capture card's HDMI sound) with its own meter
+- Push-to-mute and a mic mute button with a clear on-screen state
+- Screenshot of the current canvas
+- Recover/repair for a recording cut off by a power loss
+- Per-take notes or a title in the file name
+
 ## Not planned
 
 React is not an OBS replacement (DECISIONS, first entry): no scenes, no

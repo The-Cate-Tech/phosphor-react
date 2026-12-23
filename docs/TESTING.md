@@ -19,6 +19,15 @@ Known in the build container (2 CPU cores): the software compositor runs behind
 real time, so recordings come out short and layout changes appear late. That's
 the container, not the app; check timing on real hardware (below).
 
+## Tested in containers (2026-12-23)
+
+Rocky 10.3 with a headless GNOME (mutter 49) screen cast and a real PipeWire:
+launch, screen pick, re-pick, cancelled pick, record, stop, SIGTERM while
+recording, second launch, camera and mic failing mid-take, test take, MOV and
+MP4 copies. RHEL 10 (UBI), Debian 13 and Arch: build, unit tests, selftest,
+engine test, window opens. Not possible there: real cameras, capture cards,
+NVENC, KDE's picker, Resolve.
+
 ## Manual, on Petra (Rocky 10, GNOME and KDE)
 
 ### Sources
@@ -67,6 +76,21 @@ the container, not the app; check timing on real hardware (below).
 - [ ] Ctrl+R, Ctrl+T, Alt+1…4
 - [ ] Diagnostics lists encoders correctly; Copy works
 - [ ] Icon shows in the app grid, the dock and for the AppImage file itself
+
+### Things that go wrong (new in the 2026-12-23 pass)
+- [ ] Pull the capture card's HDMI cable mid-recording: recording continues, light says "Camera lost", file plays to the end
+- [ ] Close the shared window mid-recording: same, "Screen lost"
+- [ ] Press the desktop's own "Stop sharing" while idle: React says so
+- [ ] Close React's window while recording: it saves, then closes; file plays
+- [ ] Start React a second time: the first window comes forward
+- [ ] Unplug and replug the camera in a different USB port: it comes back selected
+- [ ] "Choose…" twice in a row: the picker opens both times; only one sharing indicator
+- [ ] "Last one" after a restart: same screen, no picker (GNOME and KDE)
+- [ ] The PC does not go to sleep during a long recording
+- [ ] Webcam: camera row shows 1080p at 30 fps, not 5
+- [ ] PCIe card: appears once in the Camera list (no extra entries), row shows the real signal
+- [ ] Break config.toml on purpose: app starts with defaults, config.toml.broken kept
+- [ ] Flatpak: camera, screen pick, mic, record; Diagnostics lists its encoders
 
 ### Offline proof
 - [ ] With the network unplugged, everything above works

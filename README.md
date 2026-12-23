@@ -57,6 +57,18 @@ sudo dnf install ./phosphor-react-*.el10.x86_64.rpm
 This brings in everything it needs except codecs, which stay your choice
 (below).
 
+### Flatpak
+
+```bash
+flatpak install --user ./Phosphor-React-*-x86_64.flatpak
+flatpak run io.github.the_cate_tech.PhosphorReact
+```
+
+The Flatpak uses the GNOME runtime's GStreamer and codecs instead of the ones
+installed on your PC, and needs access to all devices to open cameras and
+capture cards (Flatpak has no narrower permission). It has no network access.
+If you can use the RPM, use the RPM.
+
 ### AppImage
 
 Download `Phosphor-React-<version>-x86_64.AppImage` from Releases, then:

@@ -200,8 +200,9 @@ pub fn camera_crop(frame_w: i32, frame_h: i32, lens: LensGeom, box_w: i32, box_h
     }
     let rw = even(rw).max(2).min(frame_w);
     let rh = even(rh).max(2).min(frame_h);
-    let left = (frame_w - rw) / 2;
-    let top = (frame_h - rh) / 2;
+    // Even offsets too, or 4:2:0 / 4:2:2 colour lands half a sample off.
+    let left = ((frame_w - rw) / 2) & !1;
+    let top = ((frame_h - rh) / 2) & !1;
     Crop { left, right: frame_w - rw - left, top, bottom: frame_h - rh - top }
 }
 

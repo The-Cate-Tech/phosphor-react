@@ -4,3 +4,9 @@
 /vendor
 *.AppImage
 *.tar.gz
+/build-aux/flatpak/work
+/flatpak-build
+/.flatpak-builder
+/repo
+*.flatpak
+*.rpm

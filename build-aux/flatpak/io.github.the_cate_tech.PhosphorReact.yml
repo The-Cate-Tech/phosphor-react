@@ -1,0 +1,75 @@
+# Flatpak manifest for Phosphor React.
+#
+# Build and install for yourself (needs flatpak-builder and the Flathub remote):
+#   flatpak install --user flathub org.gnome.Sdk//50 org.gnome.Platform//50 \
+#       org.freedesktop.Sdk.Extension.rust-stable//25.08
+#   flatpak-builder --user --install --force-clean flatpak-build \
+#       build-aux/flatpak/io.github.the_cate_tech.PhosphorReact.yml
+#   flatpak run io.github.the_cate_tech.PhosphorReact
+#
+# Single-file bundle to share:
+#   flatpak-builder --repo=repo --force-clean flatpak-build build-aux/flatpak/io.github.the_cate_tech.PhosphorReact.yml
+#   flatpak build-bundle repo Phosphor-React-<version>-x86_64.flatpak io.github.the_cate_tech.PhosphorReact
+#
+# Crates: if the source tree has a vendor/ folder (the vendored source tarball
+# does), the build is fully offline. Otherwise cargo downloads them, which
+# Flathub would not allow.
+#
+# What is different from the RPM (docs/DECISIONS.md #22): the Flatpak uses the
+# GNOME runtime's GStreamer and codecs, not the ones installed on the PC.
+
+id: io.github.the_cate_tech.PhosphorReact
+runtime: org.gnome.Platform
+runtime-version: "50"
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: phosphor-react
+
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # GPU encoders (NVENC, VA-API).
+  - --device=dri
+  # Cameras and capture cards are opened directly (V4L2). Flatpak has no
+  # narrower permission for that than "all devices".
+  - --device=all
+  # Mic and desktop audio.
+  - --socket=pulseaudio
+  # Recordings go to ~/Videos/PhosphorReact. Another folder can be picked in
+  # the app; the file chooser portal then grants just that folder.
+  - --filesystem=xdg-videos/PhosphorReact:create
+  # No --share=network: the app has no network code.
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/phosphor-react/cargo
+    CARGO_TERM_COLOR: never
+
+modules:
+  - name: phosphor-react
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --share=network
+    build-commands:
+      - if [ -d vendor ]; then mkdir -p .cargo && printf '[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "vendor"\n' > .cargo/config.toml; fi
+      - if [ -d vendor ]; then cargo build --release --locked --offline; else cargo build --release --locked; fi
+      - install -Dm755 target/release/phosphor-react -t /app/bin/
+      - install -Dm644 data/io.github.the_cate_tech.PhosphorReact.desktop -t /app/share/applications/
+      - install -Dm644 data/io.github.the_cate_tech.PhosphorReact.metainfo.xml -t /app/share/metainfo/
+      - install -Dm644 data/icons/hicolor/scalable/apps/io.github.the_cate_tech.PhosphorReact.svg -t /app/share/icons/hicolor/scalable/apps/
+      - for z in 16 24 32 48 64 128 256 512; do install -Dm644 data/icons/hicolor/${z}x${z}/apps/io.github.the_cate_tech.PhosphorReact.png -t /app/share/icons/hicolor/${z}x${z}/apps/; done
+      - install -Dm644 LICENSE LICENSING.md TRADEMARKS.md -t /app/share/licenses/io.github.the_cate_tech.PhosphorReact/
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - dist
+          - flatpak-build
+          - .flatpak-builder
+          - repo
+          - build-aux/appimage/work

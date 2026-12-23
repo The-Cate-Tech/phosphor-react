@@ -26,6 +26,9 @@ use crate::encoders::{self, Codec, EncoderInfo, Quality};
 use crate::layout::{self, Layout, LensGeom, CANVAS_H, CANVAS_W};
 use crate::portal::ScreenShare;
 
+/// Extra time the live mixers wait for late sources.
+const SLACK_NS: u64 = 120_000_000;
+
 pub const PREVIEW_W: i32 = 960;
 pub const PREVIEW_H: i32 = 540;
 
@@ -41,6 +44,8 @@ pub enum Mode {
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub camera_path: Option<String>,
+    /// The exact mode to open it in; None lets GStreamer negotiate.
+    pub camera_mode: Option<devices::CamMode>,
     pub mirror: bool,
     pub lens: LensGeom,
     pub layout: Layout,
@@ -87,6 +92,21 @@ impl Stats {
 /// Test sources instead of real devices (CI and `--engine-test`).
 pub fn fake_sources() -> bool {
     std::env::var_os("PHOSPHOR_REACT_FAKE_SOURCES").is_some()
+}
+
+/// Tests only: `PHOSPHOR_REACT_FAKE_FAIL=cam:90` makes that fake source die
+/// after 90 buffers, like a pulled cable.
+fn fake_failure(tag: &str) -> Result<Option<gst::Element>, String> {
+    if !fake_sources() {
+        return Ok(None);
+    }
+    let Ok(v) = std::env::var("PHOSPHOR_REACT_FAKE_FAIL") else { return Ok(None) };
+    let Some(n) = v.split(',').find_map(|x| x.strip_prefix(tag)?.strip_prefix(':')?.parse::<i32>().ok()) else {
+        return Ok(None);
+    };
+    let e = make("identity", Some(&format!("{tag}fail")))?;
+    e.set_property("error-after", n);
+    Ok(Some(e))
 }
 
 pub fn now_ms() -> u64 {
@@ -181,9 +201,81 @@ impl Geo {
     }
 }
 
+/// Which part of the graph a problem came from. Losing a source must not take
+/// the recording down with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Camera,
+    Screen,
+    Mic,
+    Desktop,
+    Encoder,
+    /// The file, or anything else the recording can't go on without.
+    Core,
+}
+
+impl Part {
+    /// From an element's full path; our elements are named by part.
+    fn of(path: &str) -> Part {
+        // The outermost named element decides (decoders sit inside "camdec").
+        for seg in path.split('/').filter_map(|s| s.split(':').next_back()) {
+            for (prefix, part) in [
+                ("cam", Part::Camera),
+                ("screen", Part::Screen),
+                ("mic", Part::Mic),
+                ("desk", Part::Desktop),
+                ("venc", Part::Encoder),
+            ] {
+                if seg.starts_with(prefix) {
+                    return part;
+                }
+            }
+        }
+        Part::Core
+    }
+
+    pub fn is_source(self) -> bool {
+        matches!(self, Part::Camera | Part::Screen | Part::Mic | Part::Desktop)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Part::Camera => "Camera",
+            Part::Screen => "Screen",
+            Part::Mic => "Mic",
+            Part::Desktop => "Desktop audio",
+            Part::Encoder => "Encoder",
+            Part::Core => "Recording",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Problem {
+    pub part: Part,
+    pub msg: String,
+}
+
+impl From<String> for Problem {
+    fn from(msg: String) -> Problem {
+        Problem { part: Part::Core, msg }
+    }
+}
+
+impl From<&str> for Problem {
+    fn from(msg: &str) -> Problem {
+        msg.to_string().into()
+    }
+}
+
+fn problem_from(e: &gst::message::Error) -> Problem {
+    let path = e.src().map(|s| s.path_string().to_string()).unwrap_or_default();
+    Problem { part: Part::of(&path), msg: e.error().to_string() }
+}
+
 #[derive(Debug)]
 pub enum Event {
-    Error(String),
+    Error(Problem),
     Eos,
     /// GStreamer had no plugin for something in the file it was asked to play
     /// (its own description, e.g. "H.264 decoder"). It plays the rest.
@@ -201,6 +293,7 @@ pub struct Engine {
     clap_audio: Arc<Mutex<Vec<AudioPoint>>>,
     clap_motion: Arc<Mutex<Vec<MotionPoint>>>,
     file_done: Arc<std::sync::atomic::AtomicBool>,
+    preview_on: std::cell::Cell<bool>,
     on_event: std::rc::Rc<dyn Fn(Event)>,
 }
 
@@ -263,6 +356,7 @@ impl Engine {
             clap_audio: Arc::new(Mutex::new(Vec::new())),
             clap_motion: Arc::new(Mutex::new(Vec::new())),
             file_done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            preview_on: std::cell::Cell::new(true),
             on_event,
         }
     }
@@ -326,13 +420,28 @@ impl Engine {
         });
     }
 
+    /// A source died mid-take: blank its box instead of freezing its last frame.
+    pub fn hide(&self, part: Part) {
+        let g = self.geo.lock().unwrap();
+        let pad = match part {
+            Part::Camera => &g.cam_pad,
+            Part::Screen => &g.scr_pad,
+            _ => &None,
+        };
+        if let Some(p) = pad {
+            p.set_property("alpha", 0.0f64);
+        }
+    }
+
     pub fn set_mirror(&self, on: bool) {
         if let Some(f) = self.pipeline.as_ref().and_then(|p| p.by_name("camflip")) {
             f.set_property_from_str("video-direction", if on { "horiz" } else { "identity" });
         }
     }
 
+    /// Remembered across restarts, so mini mode stays cheap while recording.
     pub fn set_preview_enabled(&self, on: bool) {
+        self.preview_on.set(on);
         if let Some(v) = self.pipeline.as_ref().and_then(|p| p.by_name("pvalve")) {
             v.set_property("drop", !on);
         }
@@ -374,7 +483,7 @@ impl Engine {
         playbin.set_property("uri", uri.as_str());
         let vbin = gst::parse::bin_from_description(
             &format!(
-                "videoconvert ! videoscale ! video/x-raw,format=RGBA,width={PREVIEW_W},height={PREVIEW_H},pixel-aspect-ratio=1/1 ! appsink name=psink max-buffers=2 drop=false wait-on-eos=false"
+                "videoconvert ! videoscale ! video/x-raw,format=RGBA,width={PREVIEW_W},height={PREVIEW_H},pixel-aspect-ratio=1/1 ! appsink name=psink max-buffers=2 drop=true wait-on-eos=false"
             ),
             true,
         )
@@ -398,6 +507,9 @@ impl Engine {
 
     fn watch_bus(&mut self, pipeline: &gst::Pipeline) {
         let bus = pipeline.bus().expect("pipeline bus");
+        // One failing element often reports two or three errors; pass on the
+        // first per part.
+        let seen = std::cell::RefCell::new(Vec::<Part>::new());
         let on_event = self.on_event.clone();
         let stats = self.stats.clone();
         let clap_audio = self.clap_audio.clone();
@@ -407,8 +519,12 @@ impl Engine {
                 use gst::MessageView;
                 match msg.view() {
                     MessageView::Error(e) => {
-                        let src = e.src().map(|s| s.name().to_string()).unwrap_or_default();
-                        on_event(Event::Error(format!("{src}: {}", e.error())));
+                        let p = problem_from(e);
+                        eprintln!("phosphor-react: {:?}: {} ({:?})", p.part, p.msg, e.debug());
+                        if !seen.borrow().contains(&p.part) {
+                            seen.borrow_mut().push(p.part);
+                            on_event(Event::Error(p));
+                        }
                     }
                     MessageView::Eos(_) => on_event(Event::Eos),
                     MessageView::Element(el) => {
@@ -430,7 +546,7 @@ impl Engine {
     }
 
     /// Build and start a pipeline for `mode`.
-    pub fn start(&mut self, mode: Mode, plan: &Plan, screen: Option<&ScreenShare>) -> Result<(), String> {
+    pub fn start(&mut self, mode: Mode, plan: &Plan, screen: Option<&ScreenShare>) -> Result<(), Problem> {
         self.shutdown();
         self.stats.reset();
         self.file_done.store(false, Ordering::Release);
@@ -453,18 +569,27 @@ impl Engine {
                 return Err(e);
             }
         }
-        self.watch_bus(&pipeline);
         self.geo.lock().unwrap().apply();
-        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+        if pipeline.set_state(gst::State::Playing).is_err() {
+            // Ask the bus who refused, so the caller can say it (and preview can
+            // go on without that source).
+            let found = pipeline
+                .bus()
+                .and_then(|b| b.pop_filtered(&[gst::MessageType::Error]))
+                .and_then(|m| match m.view() {
+                    gst::MessageView::Error(e) => Some(problem_from(e)),
+                    _ => None,
+                });
             let _ = pipeline.set_state(gst::State::Null);
             self.shutdown();
-            return Err(format!("Couldn't start capture: {e}. A camera may be busy in another app."));
+            return Err(found.unwrap_or_else(|| "Couldn't start capture.".into()));
         }
+        self.watch_bus(&pipeline);
         self.pipeline = Some(pipeline);
         Ok(())
     }
 
-    fn build(&mut self, p: &gst::Pipeline, mode: &Mode, plan: &Plan, screen: Option<&ScreenShare>) -> Result<(), String> {
+    fn build(&mut self, p: &gst::Pipeline, mode: &Mode, plan: &Plan, screen: Option<&ScreenShare>) -> Result<(), Problem> {
         let fps = plan.fps;
         let raw_canvas = format!(
             "video/x-raw,width={CANVAS_W},height={CANVAS_H},framerate={fps}/1,pixel-aspect-ratio=1/1"
@@ -478,8 +603,13 @@ impl Engine {
         let bgcaps = caps(&raw_canvas);
         let comp = make("compositor", Some("comp"))?;
         comp.set_property_from_str("background", "black");
+        // Slack for slow sources (MJPEG decode, capture cards). With none, a
+        // frame that is one frame late is thrown away and the camera freezes.
+        // Timestamps are untouched, so A/V sync in the file doesn't change.
+        comp.set_property("latency", SLACK_NS);
         let outcaps = caps(&raw_canvas);
         let vconv = make("videoconvert", None)?;
+        set_if(&vconv, "n-threads", 4u32);
         let vtee = make("tee", Some("vtee"))?;
         p.add_many([&bg, &bgcaps, &comp, &outcaps, &vconv, &vtee]).map_err(|e| e.to_string())?;
         link(&[&bg, &bgcaps])?;
@@ -491,6 +621,7 @@ impl Engine {
         // --- preview
         let pq = leaky_queue(None, 2)?;
         let valve = make("valve", Some("pvalve"))?;
+        valve.set_property("drop", !self.preview_on.get());
         let pscale = make("videoscale", None)?;
         let pconv = make("videoconvert", None)?;
         let pcaps = caps(&format!(
@@ -518,7 +649,7 @@ impl Engine {
             src.set_property("is-live", true);
             src.set_property_from_str("pattern", "ball");
             let c = caps(&format!("video/x-raw,width=2560,height=1440,framerate={fps}/1"));
-            let sconv = make("videoconvert", Some("scrconv"))?;
+            let sconv = fake_failure("screen")?.map_or_else(|| make("videoconvert", Some("screenconv")), Ok)?;
             let sq = leaky_queue(None, 3)?;
             p.add_many([&src, &c, &sconv, &sq]).map_err(|e| e.to_string())?;
             link(&[&src, &c, &sconv, &sq])?;
@@ -529,15 +660,14 @@ impl Engine {
             g.scr_pad = Some(pad);
         }
         if let Some(sc) = screen {
-            let fd = sc.dup_fd().ok_or("Couldn't reuse the screen share. Pick the screen again.")?;
             let src = make("pipewiresrc", Some("screensrc"))?;
-            src.set_property("fd", fd);
+            src.set_property("fd", sc.fd());
             src.set_property("path", sc.node_id.to_string());
             src.set_property("do-timestamp", true);
             // Re-send the last frame when the screen is still, so a static
             // slide doesn't stall the stream.
             set_if(&src, "keepalive-time", 1000i32);
-            let sconv = make("videoconvert", Some("scrconv"))?;
+            let sconv = make("videoconvert", Some("screenconv"))?;
             set_if(&sconv, "n-threads", 4u32);
             let sq = leaky_queue(None, 3)?;
             p.add_many([&src, &sconv, &sq]).map_err(|e| e.to_string())?;
@@ -583,7 +713,7 @@ impl Engine {
             }
             Mode::Record(path) | Mode::Test(path) => {
                 let mux = make("matroskamux", Some("mux"))?;
-                let fsink = make("filesink", None)?;
+                let fsink = make("filesink", Some("filesink"))?;
                 fsink.set_property("location", path.to_string_lossy().to_string());
                 p.add_many([&mux, &fsink]).map_err(|e| e.to_string())?;
                 link(&[&mux, &fsink])?;
@@ -620,6 +750,7 @@ impl Engine {
                     }
                 } else {
                     let amix = make("audiomixer", Some("amix"))?;
+                    amix.set_property("latency", SLACK_NS);
                     let conv = make("audioconvert", None)?;
                     let c = caps(pcm);
                     p.add_many([&amix, &conv, &c]).map_err(|e| e.to_string())?;
@@ -644,11 +775,22 @@ impl Engine {
             s.set_property("device", path);
             s
         };
-        // Prefer 1080p, raw (lowest latency) before MJPEG; take anything else.
-        let ccaps = caps(
-            "video/x-raw,width=1920,height=1080; image/jpeg,width=1920,height=1080; video/x-raw; image/jpeg",
-        );
-        let dec = make("decodebin", None)?;
+        // Normally one exact mode, chosen from what the driver lists. Without a
+        // list: 1080p, raw before MJPEG, then anything.
+        let mode = plan.camera_mode.as_ref().filter(|_| !fake_sources());
+        let ccaps = caps(&mode.map(|m| m.caps_string()).unwrap_or_else(|| {
+            "video/x-raw,width=1920,height=1080; image/jpeg,width=1920,height=1080; video/x-raw; image/jpeg".into()
+        }));
+        // A known format needs no guessing: raw passes through, MJPEG gets the
+        // plain CPU decoder, whose output every later element accepts.
+        let dec = match mode {
+            Some(m) if m.mjpeg => make("jpegdec", Some("camdec"))?,
+            Some(_) => make("identity", Some("camdec"))?,
+            None => match fake_failure("cam")? {
+                Some(f) => f,
+                None => make("decodebin", Some("camdec"))?,
+            },
+        };
         let cconv = make("videoconvert", Some("camconv"))?;
         set_if(&cconv, "n-threads", 2u32);
         let flip = make("videoflip", Some("camflip"))?;
@@ -656,19 +798,25 @@ impl Engine {
         // videobox, not videocrop: videocrop may only attach a crop meta that the
         // compositor ignores; videobox always crops the pixels.
         let crop = make("videobox", Some("camcrop"))?;
-        let cq = leaky_queue(Some("camq"), 3)?;
+        // A delayed camera (negative A/V offset) waits here, so make room for it.
+        let held = (-plan.av_offset_ms).max(0) * plan.fps as i64 / 1000;
+        let cq = leaky_queue(Some("camq"), 4 + held as u32)?;
         p.add_many([&src, &ccaps, &dec, &cconv, &flip, &crop, &cq]).map_err(|e| e.to_string())?;
         link(&[&src, &ccaps, &dec])?;
-        let conv_sink = cconv.static_pad("sink").unwrap();
-        dec.connect_pad_added(move |_, pad| {
-            let is_video = pad
-                .current_caps()
-                .and_then(|c| c.structure(0).map(|s| s.name().starts_with("video/")))
-                .unwrap_or(true);
-            if is_video && !conv_sink.is_linked() {
-                let _ = pad.link(&conv_sink);
-            }
-        });
+        if dec.static_pad("src").is_some() {
+            link(&[&dec, &cconv])?;
+        } else {
+            let conv_sink = cconv.static_pad("sink").unwrap();
+            dec.connect_pad_added(move |_, pad| {
+                let is_video = pad
+                    .current_caps()
+                    .and_then(|c| c.structure(0).map(|s| s.name().starts_with("video/")))
+                    .unwrap_or(true);
+                if is_video && !conv_sink.is_linked() {
+                    let _ = pad.link(&conv_sink);
+                }
+            });
+        }
         if collect_motion {
             let tee = make("tee", None)?;
             p.add(&tee).map_err(|e| e.to_string())?;
@@ -755,14 +903,22 @@ impl Engine {
         } else {
             devices::audio_source(device, &format!("{tag}src"))?
         };
-        let conv = make("audioconvert", None)?;
+        let conv = match fake_failure(tag)? {
+            Some(f) => f,
+            None => make("audioconvert", None)?,
+        };
         let res = make("audioresample", None)?;
         let c = caps("audio/x-raw,rate=48000,channels=2");
         let level = make("level", Some(&format!("{tag}level")))?;
         level.set_property("interval", interval_ns);
         level.set_property("post-messages", true);
         let q = make("queue", Some(&format!("{tag}q")))?;
-        q.set_property("max-size-time", 2_000_000_000u64);
+        // Must outlast the encoder's look-ahead (SVT-AV1 holds back over two
+        // seconds): the muxer waits for video, and if this fills up the mic
+        // stalls and sound is lost. The default 200-buffer cap is ~2 s.
+        q.set_property("max-size-buffers", 0u32);
+        q.set_property("max-size-bytes", 0u32);
+        q.set_property("max-size-time", 30_000_000_000u64);
         p.add_many([&src, &conv, &res, &c, &level, &q]).map_err(|e| e.to_string())?;
         link(&[&src, &conv, &res, &c, &level, &q])?;
         Ok(q)
@@ -833,5 +989,26 @@ fn handle_level(
         }
     } else if src == "desklevel" {
         stats.desk_peak.store(peak.to_bits(), Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Part;
+
+    #[test]
+    fn problems_are_blamed_on_the_right_part() {
+        for (path, part) in [
+            ("/GstPipeline:react/GstV4l2Src:camsrc", Part::Camera),
+            ("/GstPipeline:react/GstDecodeBin:camdec/GstJpegDec:jpegdec0", Part::Camera),
+            ("/GstPipeline:react/GstPipeWireSrc:screensrc", Part::Screen),
+            ("/GstPipeline:react/GstPulseSrc:micsrc", Part::Mic),
+            ("/GstPipeline:react/GstPulseSrc:desksrc", Part::Desktop),
+            ("/GstPipeline:react/GstNvH264Enc:venc", Part::Encoder),
+            ("/GstPipeline:react/GstFileSink:filesink", Part::Core),
+            ("/GstPipeline:react/GstMatroskaMux:mux", Part::Core),
+        ] {
+            assert_eq!(Part::of(path), part, "{path}");
+        }
     }
 }

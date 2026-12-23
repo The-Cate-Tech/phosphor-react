@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-.PHONY: build test check icon licensing appimage tarballs release clean
+.PHONY: flatpak build test check icon licensing appimage tarballs release clean
 
 build:
 	cargo build --release --locked
@@ -19,6 +19,9 @@ licensing:
 
 appimage:
 	bash build-aux/appimage/build-appimage.sh
+
+flatpak:
+	bash build-aux/flatpak/build-flatpak.sh
 
 tarballs:
 	bash build-aux/make-tarballs.sh

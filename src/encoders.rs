@@ -5,6 +5,7 @@
 //! install when there are none.
 
 use gst::prelude::*;
+use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
@@ -82,6 +83,14 @@ pub fn available(codec: Codec) -> Vec<EncoderInfo> {
         .collect()
 }
 
+/// Encoders that are installed but failed to start here (e.g. NVENC after a
+/// driver update). "Auto" skips them until the app restarts.
+static BROKEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+pub fn mark_broken(element: &'static str) {
+    BROKEN.lock().unwrap().push(element);
+}
+
 /// `choice` is "auto" or an element name.
 pub fn pick(codec: Codec, choice: &str) -> Option<EncoderInfo> {
     let list = available(codec);
@@ -90,7 +99,8 @@ pub fn pick(codec: Codec, choice: &str) -> Option<EncoderInfo> {
             return Some(*e);
         }
     }
-    list.first().copied()
+    let broken = BROKEN.lock().unwrap();
+    list.iter().find(|e| !broken.contains(&e.element)).or(list.first()).copied()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

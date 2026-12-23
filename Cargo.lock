@@ -899,6 +899,7 @@ dependencies = [
  "ashpd",
  "chrono",
  "dirs",
+ "futures-core",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",

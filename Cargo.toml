@@ -19,6 +19,7 @@ gst-app = { package = "gstreamer-app", version = "0.25" }
 gst-video = { package = "gstreamer-video", version = "0.25" }
 # Screen picker (xdg-desktop-portal ScreenCast)
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"] }
+futures-core = "0.3"
 # Settings
 serde = { version = "1", features = ["derive"] }
 toml = "1"
