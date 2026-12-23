@@ -260,3 +260,36 @@ The portal's restore token is sent only by the "Last one" button (shown when a
 token exists and nothing is shared). Sending it from "Choose…" made the
 desktop return the previous screen without showing its picker.
 
+### 29. In step with the clock, or skip frames
+
+The canvas is watched against the pipeline clock. When a frame is more than
+0.4 s late, the compositor is told so (a QoS event, as a video sink would send)
+and skips ahead; skipped frames count as dropped in the status bar. The report
+stops at the compositor, or the camera's converters would drop frames too.
+*Why:* nothing in this graph is synchronised to a display, so on a slow PC the
+canvas silently fell behind. The file then held less picture than sound, and
+the status bar said "dropped 0". `--engine-test` now fails if the picture
+doesn't cover the whole take.
+
+### 30. No sink waits for a first buffer
+
+Every sink runs with `async=false`. With GStreamer's usual start-up handshake
+the preview waited for the file, the file for the encoder's first output and
+the encoder for the canvas; a layout switch in that window made the canvas wait
+for the preview, and the recording froze. A live recorder gains nothing from
+the handshake.
+
+### 31. Big blocks of memory go straight back
+
+At start glibc is told to return blocks of 1 MB and up as soon as they're
+freed, and what an encoder leaves behind is trimmed after each take
+(`src/memory.rs`). Otherwise the allocator kept gigabytes of old video frames.
+
+### 32. A silent camera is checked until it answers
+
+PCIe capture cards are always present, so no hot-plug event says that the
+camera on the cable was switched on. While the chosen camera gives no picture
+in preview, React opens it on its own every 5 seconds in the background and
+brings it back when frames arrive. The rest of the preview isn't disturbed.
+Cards must have a V4L2 driver (`/dev/video…`); Blackmagic DeckLink cards use
+their own SDK instead and are not supported.

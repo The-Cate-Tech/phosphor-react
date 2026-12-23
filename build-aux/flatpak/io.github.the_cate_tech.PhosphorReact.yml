@@ -9,7 +9,7 @@
 #
 # Single-file bundle to share:
 #   flatpak-builder --repo=repo --force-clean flatpak-build build-aux/flatpak/io.github.the_cate_tech.PhosphorReact.yml
-#   flatpak build-bundle repo Phosphor-React-<version>-x86_64.flatpak io.github.the_cate_tech.PhosphorReact
+#   flatpak build-bundle repo phosphor-react-<version>.flatpak io.github.the_cate_tech.PhosphorReact
 #
 # Crates: if the source tree has a vendor/ folder (the vendored source tarball
 # does), the build is fully offline. Otherwise cargo downloads them, which

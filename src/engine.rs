@@ -26,6 +26,10 @@ use crate::encoders::{self, Codec, EncoderInfo, Quality};
 use crate::layout::{self, Layout, LensGeom, CANVAS_H, CANVAS_W};
 use crate::portal::ScreenShare;
 
+/// A canvas frame this late means the PC can't keep up; skip ahead. Well above
+/// the slack below plus what sources normally add.
+const LATE_NS: i64 = 400_000_000;
+
 /// Extra time the live mixers wait for late sources.
 const SLACK_NS: u64 = 120_000_000;
 
@@ -64,6 +68,8 @@ pub struct Plan {
 pub struct Stats {
     pub encoded_frames: AtomicU64,
     pub dropped_frames: AtomicU64,
+    /// Running time (ms) of the newest frame handed to the encoder.
+    pub video_ms: AtomicU64,
     /// Wall-clock ms of the last camera frame (0 = never).
     pub last_camera_ms: AtomicU64,
     /// f64 bits, dBFS
@@ -77,6 +83,7 @@ impl Stats {
     pub fn reset(&self) {
         self.encoded_frames.store(0, Ordering::Relaxed);
         self.dropped_frames.store(0, Ordering::Relaxed);
+        self.video_ms.store(0, Ordering::Relaxed);
         self.last_camera_ms.store(0, Ordering::Relaxed);
         self.mic_peak.store((-90.0f64).to_bits(), Ordering::Relaxed);
         self.desk_peak.store((-90.0f64).to_bits(), Ordering::Relaxed);
@@ -107,6 +114,29 @@ fn fake_failure(tag: &str) -> Result<Option<gst::Element>, String> {
     let e = make("identity", Some(&format!("{tag}fail")))?;
     e.set_property("error-after", n);
     Ok(Some(e))
+}
+
+/// Does this camera give a picture right now? Opens it on its own for up to 3 s.
+/// Blocking; run it off the UI thread, and only while nothing else has it open.
+pub fn camera_answers(path: &str) -> bool {
+    if fake_sources() {
+        return true;
+    }
+    let (Ok(src), Ok(sink)) = (make("v4l2src", None), make("fakesink", None)) else { return false };
+    src.set_property("device", path);
+    src.set_property("num-buffers", 2i32);
+    let p = gst::Pipeline::new();
+    if p.add_many([&src, &sink]).is_err() || src.link(&sink).is_err() {
+        return false;
+    }
+    let _ = p.set_state(gst::State::Playing);
+    let types = [gst::MessageType::Eos, gst::MessageType::Error];
+    let ok = p
+        .bus()
+        .and_then(|b| b.timed_pop_filtered(gst::ClockTime::from_seconds(3), &types))
+        .is_some_and(|m| m.type_() == gst::MessageType::Eos);
+    let _ = p.set_state(gst::State::Null);
+    ok
 }
 
 pub fn now_ms() -> u64 {
@@ -319,6 +349,17 @@ fn leaky_queue(name: Option<&str>, buffers: u32) -> Result<gst::Element, String>
     q.set_property("max-size-bytes", 0u32);
     q.set_property("max-size-time", 0u64);
     Ok(q)
+}
+
+/// A compositor input that keeps lateness reports to the compositor itself.
+/// Passed on, they make every converter in the source chains drop frames too.
+fn canvas_pad(comp: &gst::Element) -> Result<gst::Pad, String> {
+    let pad = comp.request_pad_simple("sink_%u").ok_or("compositor pad")?;
+    pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| match &info.data {
+        Some(gst::PadProbeData::Event(ev)) if ev.type_() == gst::EventType::Qos => gst::PadProbeReturn::Drop,
+        _ => gst::PadProbeReturn::Ok,
+    });
+    Ok(pad)
 }
 
 fn set_if<V: Into<gst::glib::Value>>(e: &gst::Element, prop: &str, v: V) {
@@ -613,10 +654,39 @@ impl Engine {
         let vtee = make("tee", Some("vtee"))?;
         p.add_many([&bg, &bgcaps, &comp, &outcaps, &vconv, &vtee]).map_err(|e| e.to_string())?;
         link(&[&bg, &bgcaps])?;
-        let bgpad = comp.request_pad_simple("sink_%u").ok_or("compositor pad")?;
+        let bgpad = canvas_pad(&comp)?;
         bgpad.set_property("zorder", 0u32);
         bgcaps.static_pad("src").unwrap().link(&bgpad).map_err(|e| e.to_string())?;
         link(&[&comp, &outcaps, &vconv, &vtee])?;
+
+        // Stay in step with the clock. Nothing downstream is synchronised, so on
+        // a PC that can't keep up the compositor would fall further and further
+        // behind: the picture covers less time than the sound, and Stop cuts off
+        // the rest. Report lateness as a video sink would (QoS), and it skips
+        // frames instead. Skipped frames are counted as dropped.
+        let weak = comp.downgrade();
+        let stats = self.stats.clone();
+        let frame_ns = 1_000_000_000 / fps.max(1) as i64;
+        let counting = *mode != Mode::Preview;
+        let last = Mutex::new(None::<i64>);
+        comp.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let Some(comp) = weak.upgrade() else { return gst::PadProbeReturn::Ok };
+            let (Some(pts), Some(now)) = (info.buffer().and_then(|b| b.pts()), comp.current_running_time()) else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let t = pts.nseconds() as i64;
+            if let Some(prev) = last.lock().unwrap().replace(t).filter(|_| counting) {
+                let skipped = (t - prev + frame_ns / 2) / frame_ns - 1;
+                if skipped > 0 {
+                    stats.dropped_frames.fetch_add(skipped as u64, Ordering::Relaxed);
+                }
+            }
+            // GStreamer rejects "earlier than the timestamp itself".
+            let late = (now.nseconds() as i64 - t - LATE_NS).max(-t);
+            let kind = if late > 0 { gst::QOSType::Underflow } else { gst::QOSType::Overflow };
+            pad.send_event(gst::event::Qos::new(kind, if late > 0 { 2.0 } else { 1.0 }, late, pts));
+            gst::PadProbeReturn::Ok
+        });
 
         // --- preview
         let pq = leaky_queue(None, 2)?;
@@ -633,6 +703,7 @@ impl Engine {
             .drop(true)
             .sync(false)
             .wait_on_eos(false) // never hold up a recording's EOS
+            .async_(false) // see the file sink
             .build();
         p.add_many([&pq, &valve, &pscale, &pconv, &pcaps, psink.upcast_ref()]).map_err(|e| e.to_string())?;
         link(&[&vtee, &pq, &valve, &pscale, &pconv, &pcaps, psink.upcast_ref()])?;
@@ -653,7 +724,7 @@ impl Engine {
             let sq = leaky_queue(None, 3)?;
             p.add_many([&src, &c, &sconv, &sq]).map_err(|e| e.to_string())?;
             link(&[&src, &c, &sconv, &sq])?;
-            let pad = comp.request_pad_simple("sink_%u").ok_or("compositor pad")?;
+            let pad = canvas_pad(&comp)?;
             sq.static_pad("src").unwrap().link(&pad).map_err(|e| e.to_string())?;
             let mut g = self.geo.lock().unwrap();
             g.screen_frame = Some((2560, 1440));
@@ -672,7 +743,7 @@ impl Engine {
             let sq = leaky_queue(None, 3)?;
             p.add_many([&src, &sconv, &sq]).map_err(|e| e.to_string())?;
             link(&[&src, &sconv, &sq])?;
-            let pad = comp.request_pad_simple("sink_%u").ok_or("compositor pad")?;
+            let pad = canvas_pad(&comp)?;
             sq.static_pad("src").unwrap().link(&pad).map_err(|e| e.to_string())?;
             let geo = self.geo.clone();
             sconv.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
@@ -714,6 +785,12 @@ impl Engine {
             Mode::Record(path) | Mode::Test(path) => {
                 let mux = make("matroskamux", Some("mux"))?;
                 let fsink = make("filesink", Some("filesink"))?;
+                // No sink waits for a first buffer before the pipeline counts as
+                // running. With that handshake, the preview waited for the file,
+                // the file for the encoder's first output, the encoder for the
+                // canvas; a layout switch in that window made the canvas wait
+                // for the preview, and the recording froze for good.
+                fsink.set_property("async", false);
                 fsink.set_property("location", path.to_string_lossy().to_string());
                 p.add_many([&mux, &fsink]).map_err(|e| e.to_string())?;
                 link(&[&mux, &fsink])?;
@@ -825,7 +902,7 @@ impl Engine {
         } else {
             link(&[&cconv, &flip, &crop, &cq])?;
         }
-        let pad = comp.request_pad_simple("sink_%u").ok_or("compositor pad")?;
+        let pad = canvas_pad(comp)?;
         cq.static_pad("src").unwrap().link(&pad).map_err(|e| e.to_string())?;
 
         // Learn the camera's frame size, then crop for the current layout.
@@ -868,7 +945,7 @@ impl Engine {
         let scale = make("videoscale", None)?;
         let conv = make("videoconvert", None)?;
         let c = caps("video/x-raw,format=GRAY8,width=64,height=36");
-        let sink = gst_app::AppSink::builder().sync(false).max_buffers(8).drop(false).wait_on_eos(false).build();
+        let sink = gst_app::AppSink::builder().sync(false).max_buffers(8).drop(false).wait_on_eos(false).async_(false).build();
         p.add_many([&q, &scale, &conv, &c, sink.upcast_ref()]).map_err(|e| e.to_string())?;
         link(&[tee, &q, &scale, &conv, &c, sink.upcast_ref()])?;
         let motion = self.clap_motion.clone();
@@ -946,6 +1023,13 @@ impl Engine {
         q.connect("overrun", false, move |_| {
             stats.dropped_frames.fetch_add(1, Ordering::Relaxed);
             None
+        });
+        let stats = self.stats.clone();
+        enc.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
+                stats.video_ms.store(pts.mseconds(), Ordering::Relaxed);
+            }
+            gst::PadProbeReturn::Ok
         });
         let stats = self.stats.clone();
         enc.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {

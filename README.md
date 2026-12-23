@@ -20,7 +20,8 @@ zero telemetry, no accounts, no network code.
   **React** (camera ¼ left, screen ¾ right), **Demo** (screen full, camera in a
   corner), **Cam** (camera only), **Split** (50/50). No sliders, no dragging.
 - **Camera or capture card:** any V4L2 device (USB webcams, UVC HDMI dongles,
-  PCIe capture cards). Hot-plug aware. Mirror switch.
+  PCIe capture cards with a V4L2 driver; not Blackmagic DeckLink). Hot-plug
+  aware, and a camera switched on later is picked up by itself. Mirror switch.
 - **Anamorphic lenses:** a 1.00–2.00× squeeze slider with snap points (1.25,
   1.33, 1.5, 1.6, 1.8, 2.0) that still takes odd factors, saved as named lens
   profiles. Handles S35 lenses on a full-frame body (crops the vignette) and
@@ -60,7 +61,7 @@ This brings in everything it needs except codecs, which stay your choice
 ### Flatpak
 
 ```bash
-flatpak install --user ./Phosphor-React-*-x86_64.flatpak
+flatpak install --user ./phosphor-react-*.flatpak
 flatpak run io.github.the_cate_tech.PhosphorReact
 ```
 

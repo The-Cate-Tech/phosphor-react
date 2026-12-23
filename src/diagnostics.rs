@@ -246,6 +246,7 @@ pub fn engine_test() -> i32 {
         println!("FAIL record start: {e:?}");
         return 1;
     }
+    let started = std::time::Instant::now();
     for l in [Layout::Demo, Layout::Cam, Layout::Split, Layout::React] {
         if let Some(Err(e)) = pump(dwell, &eng, &events) {
             println!("FAIL during recording: {e}");
@@ -253,6 +254,7 @@ pub fn engine_test() -> i32 {
         }
         eng.set_layout(l);
     }
+    let real = started.elapsed().as_millis() as i64;
     eng.finish();
     match pump(15000, &eng, &events) {
         Some(Ok(())) => {}
@@ -263,9 +265,17 @@ pub fn engine_test() -> i32 {
     }
     let frames = eng.stats.encoded_frames.load(std::sync::atomic::Ordering::Relaxed);
     let dropped = eng.stats.dropped_frames.load(std::sync::atomic::Ordering::Relaxed);
+    let video = eng.stats.video_ms.load(std::sync::atomic::Ordering::Relaxed) as i64;
     eng.shutdown();
+    // However slow the machine, the picture must cover the whole take.
+    if (real - video).abs() < 1500 {
+        println!("ok   picture keeps up with the clock ({video} of {real} ms)");
+    } else {
+        println!("FAIL picture covers only {video} of {real} ms");
+        fails += 1;
+    }
     let size = std::fs::metadata(&mkv).map(|m| m.len()).unwrap_or(0);
-    if size > 10_000 && frames > 30 {
+    if size > 10_000 && frames > 10 {
         println!("ok   recorded {size} bytes, {frames} frames encoded, {dropped} dropped, 4 live layout switches");
     } else {
         println!("FAIL recording too small ({size} bytes, {frames} frames)");

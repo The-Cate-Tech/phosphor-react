@@ -15,6 +15,7 @@ mod diagnostics;
 mod encoders;
 mod engine;
 mod layout;
+mod memory;
 mod portal;
 mod remux;
 mod sysload;
@@ -42,6 +43,7 @@ fn main() -> std::process::ExitCode {
         }
         _ => {}
     }
+    memory::settle();
     if let Err(e) = gst::init() {
         eprintln!("GStreamer failed to start: {e}");
         return std::process::ExitCode::FAILURE;

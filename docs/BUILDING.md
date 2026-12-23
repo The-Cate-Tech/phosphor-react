@@ -3,12 +3,16 @@
 Rocky Linux / RHEL 10 is the only target, so build there (a clean Rocky 10
 container is fine).
 
+`bash build-aux/setup-build-deps.sh` checks for everything needed and asks
+before installing. Or by hand:
+
 ```bash
 sudo dnf install dnf-plugins-core && sudo dnf config-manager --set-enabled crb
 sudo dnf install rust cargo gcc gtk4-devel libadwaita-devel gstreamer1-devel \
     gstreamer1-plugins-base-devel python3-fonttools librsvg2-tools
 make check      # build, unit tests, offline selftest + engine test
 make appimage   # dist/Phosphor-React-<v>-x86_64.AppImage (+ .sha256)
+make flatpak    # dist/phosphor-react-<v>.flatpak (needs flatpak-builder and Flathub)
 make tarballs   # dist/ binary tarball, vendored source tarball, SHA256SUMS
 ```
 

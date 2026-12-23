@@ -24,9 +24,21 @@ the container, not the app; check timing on real hardware (below).
 Rocky 10.3 with a headless GNOME (mutter 49) screen cast and a real PipeWire:
 launch, screen pick, re-pick, cancelled pick, record, stop, SIGTERM while
 recording, second launch, camera and mic failing mid-take, test take, MOV and
-MP4 copies. RHEL 10 (UBI), Debian 13 and Arch: build, unit tests, selftest,
-engine test, window opens. Not possible there: real cameras, capture cards,
-NVENC, KDE's picker, Resolve.
+MP4 copies, layout switches from the first instant of a take, a picker that
+never answers, memory and open files over repeated takes.
+
+Debian 13 and Arch: built from source, unit tests, selftest, engine test,
+window opens (on X11, with test sources).
+
+RHEL 10.3 (Red Hat's UBI image): the RPM installs, selftest and engine test
+pass. UBI has no GTK, so GTK, libadwaita and some GStreamer parts came from
+Rocky's rebuilds; a subscribed RHEL desktop has not been tried.
+
+The Flatpak: diagnostics, selftest and engine test pass inside the GNOME 50
+runtime, and the window opens.
+
+Not possible in containers: real cameras, capture cards, NVENC, the real GNOME
+and KDE pickers (a stand-in portal was used), smoothness, Resolve.
 
 ## Manual, on Petra (Rocky 10, GNOME and KDE)
 
@@ -86,8 +98,10 @@ NVENC, KDE's picker, Resolve.
 - [ ] Unplug and replug the camera in a different USB port: it comes back selected
 - [ ] "Choose…" twice in a row: the picker opens both times; only one sharing indicator
 - [ ] "Last one" after a restart: same screen, no picker (GNOME and KDE)
+- [ ] Switch layouts quickly right after pressing Record: picture keeps moving, file plays to the end
 - [ ] The PC does not go to sleep during a long recording
 - [ ] Webcam: camera row shows 1080p at 30 fps, not 5
+- [ ] PCIe card: start React with the camera OFF, then switch it on: the picture appears within ~10 s by itself
 - [ ] PCIe card: appears once in the Camera list (no extra entries), row shows the real signal
 - [ ] Break config.toml on purpose: app starts with defaults, config.toml.broken kept
 - [ ] Flatpak: camera, screen pick, mic, record; Diagnostics lists its encoders

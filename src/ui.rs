@@ -141,7 +141,11 @@ pub struct App {
     /// Counts takes and shares, so a late timer can't act on the next one.
     take: Cell<u64>,
     share: Cell<u64>,
+    /// Counts openings of the picker; a stale answer is ignored.
+    pick: Cell<u64>,
     ticks: Cell<u32>,
+    /// Checking whether a silent camera has come back.
+    checking: Cell<bool>,
     _themer: Themer,
     _monitor_watch: RefCell<Option<gst::bus::BusWatchGuard>>,
 }
@@ -274,6 +278,7 @@ pub fn build(app: &adw::Application) {
     // Toasts sit over the preview, never over Record and Stop.
     let toasts = adw::ToastOverlay::new();
     toasts.set_child(Some(&overlay));
+    toasts.set_vexpand(true);
     left.append(&toasts);
     left.append(&controls);
 
@@ -389,6 +394,7 @@ pub fn build(app: &adw::Application) {
     let main = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     main.append(&left);
     main.append(&page);
+    main.set_vexpand(true);
 
     let status = gtk::Label::new(Some(""));
     status.add_css_class("status-bar");
@@ -507,7 +513,9 @@ pub fn build(app: &adw::Application) {
         jobs: Cell::new(0),
         take: Cell::new(0),
         share: Cell::new(0),
+        pick: Cell::new(0),
         ticks: Cell::new(0),
+        checking: Cell::new(false),
         _themer: themer,
         _monitor_watch: RefCell::new(None),
     });
@@ -644,6 +652,8 @@ impl App {
         self.ui.cam_row.set_subtitle(&match (&plan.camera_mode, st.lost.contains(&Part::Camera)) {
             (_, true) => "Not working right now".to_string(),
             (Some(m), _) => m.describe(),
+            _ if st.cameras.is_empty() => "None found. Plug in a webcam or capture card".to_string(),
+            _ if st.cfg.camera_path.is_none() => "Pick your webcam or capture card".to_string(),
             _ => String::new(),
         });
         drop(st);
@@ -870,10 +880,6 @@ impl App {
                 self.ui.rec_pill.set_label("TEST PLAYBACK");
                 self.ui.rec_pill.remove_css_class("live");
             }
-        }
-        if self.picking.get() {
-            rb.set_sensitive(false);
-            tb.set_sensitive(false);
         }
         // The Tune button can't start a program outside a Flatpak sandbox.
         self.ui.tune_row.set_visible(!in_flatpak());
@@ -1121,7 +1127,8 @@ impl App {
             a.ui.preview_area.set_visible(!mini);
             a.engine.borrow().set_preview_enabled(!mini);
             if mini {
-                a.ui.win.set_default_size(620, 140);
+                a.ui.win.set_height_request(130); // libadwaita's floor is 200
+                a.ui.win.set_default_size(620, 130);
                 a.ui.win.unmaximize();
             } else {
                 a.ui.win.set_default_size(1400, 860);
@@ -1175,6 +1182,8 @@ impl App {
         if self.picking.get() || self.st.borrow().phase != Phase::Idle {
             return;
         }
+        let pick = self.pick.get() + 1;
+        self.pick.set(pick);
         self.picking.set(true);
         self.update_buttons();
         let (token, cursor) = {
@@ -1184,6 +1193,9 @@ impl App {
         let a = self.clone();
         glib::spawn_future_local(async move {
             let picked = crate::portal::pick(token, cursor).await;
+            if a.pick.get() != pick {
+                return; // recording started meanwhile; dropping it ends the share
+            }
             a.picking.set(false);
             match picked {
                 Ok(share) => {
@@ -1224,6 +1236,14 @@ impl App {
         });
     }
 
+    /// Record or Test was pressed while the desktop's picker is still open (or
+    /// never answered): go on without it rather than keeping the button locked.
+    fn abandon_pick(&self) {
+        if self.picking.replace(false) {
+            self.pick.set(self.pick.get() + 1);
+        }
+    }
+
     /// The desktop's Stop button was pressed, or the shared window closed.
     fn screen_share_ended(&self) {
         self.st.borrow_mut().screen = None;
@@ -1252,6 +1272,10 @@ impl App {
         let _ = std::fs::remove_file(path);
         self.toast(&match e.part {
             Part::Core => e.msg,
+            Part::Camera => "Not recording: no picture from the camera. Fix it, or set Camera to None.".into(),
+            Part::Mic => "Not recording: the mic isn't answering. Pick another, or None.".into(),
+            Part::Desktop => "Not recording: desktop audio isn't answering. Turn it off to go on.".into(),
+            Part::Screen => "Not recording: the screen isn't coming through. Choose it again.".into(),
             p => format!("Not recording. {}: {}", p.label(), e.msg),
         });
         self.restart_preview();
@@ -1280,9 +1304,7 @@ impl App {
     }
 
     fn toggle_record(self: &Rc<Self>) {
-        if self.picking.get() {
-            return;
-        }
+        self.abandon_pick();
         let phase = self.st.borrow().phase.clone();
         match phase {
             Phase::Idle => {
@@ -1318,9 +1340,7 @@ impl App {
     }
 
     fn toggle_test(self: &Rc<Self>) {
-        if self.picking.get() {
-            return;
-        }
+        self.abandon_pick();
         let phase = self.st.borrow().phase.clone();
         match phase {
             Phase::Idle => {
@@ -1393,6 +1413,7 @@ impl App {
     /// A take ended, well or badly: free everything and go back to preview.
     fn take_over(&self) {
         self.engine.borrow_mut().shutdown();
+        crate::memory::give_back();
         self.events.borrow_mut().clear();
         self.hold_awake(false);
         self.st.borrow_mut().phase = Phase::Idle;
@@ -1642,7 +1663,46 @@ impl App {
         let a = self.clone();
         glib::timeout_add_local(Duration::from_millis(1000), move || {
             a.tick();
+            a.look_for_camera();
             glib::ControlFlow::Continue
+        });
+    }
+
+    /// A capture card is always "plugged in", so nothing announces that the
+    /// camera on its cable was switched on. While its picture is missing, check
+    /// every few seconds and bring it back. The rest of the preview carries on.
+    fn look_for_camera(self: &Rc<Self>) {
+        let path = {
+            let st = self.st.borrow();
+            if st.phase != Phase::Idle || !st.lost.contains(&Part::Camera) || self.ticks.get() % 5 != 0 {
+                return;
+            }
+            match st.camera() {
+                Some(c) => c.path.clone(),
+                None if engine::fake_sources() => String::new(),
+                None => return,
+            }
+        };
+        if self.checking.replace(true) {
+            return;
+        }
+        let a = self.clone();
+        glib::spawn_future_local(async move {
+            let ok = gio::spawn_blocking(move || engine::camera_answers(&path)).await.unwrap_or(false);
+            a.checking.set(false);
+            let wanted = {
+                let st = a.st.borrow();
+                st.phase == Phase::Idle && st.lost.contains(&Part::Camera)
+            };
+            if ok && wanted && !a.closing.get() {
+                {
+                    let mut st = a.st.borrow_mut();
+                    st.lost.retain(|p| *p != Part::Camera);
+                    // The modes read at start may be from before the signal.
+                    st.camera_loose = true;
+                }
+                a.run_preview();
+            }
         });
     }
 
@@ -1721,14 +1781,18 @@ impl App {
         }
         let layout = Layout::from_id(&st.cfg.layout);
         for p in &st.lost {
-            bad.push(format!("{} lost", p.label()));
+            bad.push(if *p == Part::Camera && st.phase == Phase::Idle {
+                "No picture from the camera: is it on, and the cable in? Checking…".into()
+            } else {
+                format!("{} lost", p.label())
+            });
         }
         if st.cfg.camera_path.is_some() && !st.lost.contains(&Part::Camera) {
             let last = stats.last_camera_ms.load(Ordering::Relaxed);
             if st.camera().is_none() {
                 bad.push("Camera unplugged".into());
             } else if (last == 0 || now.saturating_sub(last) > 2000) && !matches!(st.phase, Phase::PlayingTest { .. }) {
-                bad.push("Camera: no signal".into());
+                bad.push("No picture from the camera: is it on, and the cable in?".into());
             }
         } else if st.cfg.camera_path.is_none() {
             warn.push("No camera".into());
