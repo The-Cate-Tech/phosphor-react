@@ -12,6 +12,8 @@ that plays straight back so you know it sounds right before you hit Record.
 Part of the [Phosphor suite](https://github.com/The-Cate-Tech). 100% local,
 zero telemetry, no accounts, no network code.
 
+![Phosphor React: the camera beside a slide, with the layouts and the Record button below](docs/screenshots/main.png)
+
 **Target:** Rocky Linux / RHEL 10 and newer, GNOME or KDE on Wayland.
 
 ## What it does

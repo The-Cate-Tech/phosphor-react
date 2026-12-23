@@ -5,9 +5,9 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <name>Phosphor React</name>
-  <summary>Hop-on split-screen recorder for demo and reaction videos</summary>
+  <summary>Record reaction and demo videos</summary>
   <developer id="io.github.the_cate_tech">
-    <name>Dennis Walter Godowsky</name>
+    <name>Dennis Godowsky (Cate-Tech)</name>
   </developer>
   <description>
     <p>Record yourself on camera next to slides, documents, websites, demos or a
@@ -21,7 +21,21 @@
   <url type="homepage">https://github.com/The-Cate-Tech/phosphor-react</url>
   <url type="bugtracker">https://github.com/The-Cate-Tech/phosphor-react/issues</url>
   <content_rating type="oars-1.1"/>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Record yourself beside what you are showing</caption>
+      <image type="source" width="1399" height="859">https://raw.githubusercontent.com/The-Cate-Tech/phosphor-react/main/docs/screenshots/main.png</image>
+    </screenshot>
+  </screenshots>
+  <branding>
+    <color type="primary" scheme_preference="light">#8ff0b5</color>
+    <color type="primary" scheme_preference="dark">#17613c</color>
+  </branding>
   <releases>
-    <release version="0.1.0" date="2026-12-23"/>
+    <release version="0.1.0" date="2026-12-23">
+      <description>
+        <p>First release: four one-click layouts, camera and screen side by side, saved lens profiles, and a test take that plays straight back.</p>
+      </description>
+    </release>
   </releases>
 </component>

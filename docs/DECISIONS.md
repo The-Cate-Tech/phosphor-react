@@ -293,3 +293,10 @@ in preview, React opens it on its own every 5 seconds in the background and
 brings it back when frames arrive. The rest of the preview isn't disturbed.
 Cards must have a V4L2 driver (`/dev/video…`); Blackmagic DeckLink cards use
 their own SDK instead and are not supported.
+
+### 33. The store picture shows the real window with drawn content
+
+`docs/screenshots/main.png` is React's own window. The presenter and the slide
+are drawings made for it, fed in where the camera and screen would be, so the
+picture contains no real person and nobody else's material. App stores load it
+from `main`: keep the file name when replacing it.
