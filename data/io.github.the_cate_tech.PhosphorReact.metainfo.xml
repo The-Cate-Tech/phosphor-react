@@ -32,6 +32,11 @@
     <color type="primary" scheme_preference="dark">#17613c</color>
   </branding>
   <releases>
+    <release version="0.1.1" date="2026-12-27">
+      <description>
+        <p>Fixes: the picture keeps recording when the sound fails, loud music no longer triggers the microphone clipping warning, a new lens can't replace another one with the same name, and a recording stops by itself before the disk is full.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-23">
       <description>
         <p>First release: four one-click layouts, camera and screen side by side, saved lens profiles, and a test take that plays straight back.</p>

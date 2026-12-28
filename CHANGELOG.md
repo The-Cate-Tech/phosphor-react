@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.1 — 2026-12-27
+
+- **If the sound server or a mic died during a recording, the picture after that moment was lost.** React said it was still recording, but the file ended there. Now the picture goes on
+- "Clipping: turn the mic down" watches the mic only. Loud music on the desktop set it off too
+- A new or renamed lens can't silently replace another one with the same name
+- A recording stops by itself, with the file closed properly, when the disk is almost full (300 MB left)
+- Clap sync stays quiet when there's no mic or camera to compare, and when the two already match
+- Messages about files and folders with `&` or `<` in their names no longer come up blank
+- What to install for encoders and decoders is given for Debian, Ubuntu and Arch too, not only Rocky
+- Icons instead of the ● and ■ characters, which Rocky's own fonts don't have
+- The RPM asks for the OpenGL ES library GTK needs to start
+- `tests/desktop`: a script that runs the real window through ten situations
+
 ## 0.1.0 — 2026-12-23
 
 First version.

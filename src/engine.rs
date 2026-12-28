@@ -422,12 +422,20 @@ impl Engine {
     /// stream stops at the same moment. `take_file_done()` turns true once the
     /// muxer has written its index and handed EOS to the file.
     pub fn finish(&self) {
+        self.end_streams(&["encq", "micq", "deskq"]);
+    }
+
+    /// EOS into these queues. Off the UI thread: an EOS waits its turn behind
+    /// the buffer in flight, and a stalled branch would freeze the window.
+    fn end_streams(&self, queues: &[&str]) {
         let Some(p) = &self.pipeline else { return };
-        for name in ["encq", "micq", "deskq"] {
-            if let Some(pad) = p.by_name(name).and_then(|q| q.static_pad("sink")) {
+        let pads: Vec<gst::Pad> =
+            queues.iter().filter_map(|n| p.by_name(n).and_then(|q| q.static_pad("sink"))).collect();
+        std::thread::spawn(move || {
+            for pad in pads {
                 pad.send_event(gst::event::Eos::new());
             }
-        }
+        });
     }
 
     pub fn take_file_done(&self) -> bool {
@@ -461,8 +469,15 @@ impl Engine {
         });
     }
 
-    /// A source died mid-take: blank its box instead of freezing its last frame.
+    /// A source died mid-take: blank its box instead of freezing its last
+    /// frame, or end its sound track. pulsesrc reports the error but doesn't
+    /// end its stream, and the file writer would go on waiting for that track.
     pub fn hide(&self, part: Part) {
+        match part {
+            Part::Mic => self.end_streams(&["micq"]),
+            Part::Desktop => self.end_streams(&["deskq"]),
+            _ => {}
+        }
         let g = self.geo.lock().unwrap();
         let pad = match part {
             Part::Camera => &g.cam_pad,
@@ -602,6 +617,10 @@ impl Engine {
             g.screen_frame = screen.and_then(|s| s.size);
         }
         let pipeline = gst::Pipeline::with_name("react");
+        // The PC's own clock keeps time. Left alone, GStreamer picks a source's
+        // clock (usually the sound's), and when that source dies the clock
+        // stops: canvas, picture and file all freeze with it (DECISIONS #34).
+        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
         match self.build(&pipeline, &mode, plan, screen) {
             Ok(()) => {}
             Err(e) => {
@@ -1061,10 +1080,11 @@ fn handle_level(
         .map(|arr| arr.iter().filter_map(|v| v.get::<f64>().ok()).fold(-90.0f64, f64::max))
         .unwrap_or(-90.0)
         .max(-90.0);
-    if peak >= -1.0 {
-        stats.last_clip_ms.store(now_ms(), Ordering::Relaxed);
-    }
     if src == "miclevel" {
+        // The mic only: mastered music sits at full scale all the time.
+        if peak >= -1.0 {
+            stats.last_clip_ms.store(now_ms(), Ordering::Relaxed);
+        }
         stats.mic_peak.store(peak.to_bits(), Ordering::Relaxed);
         if collect {
             if let Ok(rt) = s.get::<gst::ClockTime>("running-time") {

@@ -300,3 +300,18 @@ their own SDK instead and are not supported.
 are drawings made for it, fed in where the camera and screen would be, so the
 picture contains no real person and nobody else's material. App stores load it
 from `main`: keep the file name when replacing it.
+
+### 34. Second read of 0.1.0: small things that mislead
+
+A second, independent pass over 0.1.0 (2026-12-27) mostly found what the first
+had fixed. What was left misled people rather than broke recordings: a mic
+warning set off by music, a lens replaced without a word, "no clap heard" with
+no mic connected, `dnf` advice on Debian and Arch. A nearly full disk now ends
+the take early: a closed file is worth more than the last few seconds.
+
+One real loss turned up, against #23: GStreamer had made the sound source's
+clock the clock of the whole recording. When the sound server died, time stopped:
+measured, 0 frames in the 4 seconds after, against 120 on the system clock. The
+pipeline now always runs on the system clock (sound cards are kept in step with
+it), and a lost sound source also gets its end-of-stream, so the file writer
+doesn't wait for it.

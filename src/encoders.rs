@@ -246,29 +246,88 @@ pub fn decoders(codec: Codec) -> Vec<String> {
     list.into_iter().map(|f| f.name().to_string()).collect()
 }
 
-/// What to install when a codec has no encoder. Package names checked against
-/// Rocky Linux 10.3, EPEL 10 and RPM Fusion for EL 10 (DECISIONS.md #20).
+/// Which family's package names to give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Distro {
+    /// Rocky, RHEL, Alma, Fedora
+    Rpm,
+    Debian,
+    Arch,
+}
+
+pub fn distro_from(os_release: &str) -> Distro {
+    let ids: String = os_release
+        .lines()
+        .filter(|l| l.starts_with("ID=") || l.starts_with("ID_LIKE="))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(['"', '='], " ");
+    let has = |id: &str| ids.split_whitespace().any(|w| w == id);
+    if has("debian") || has("ubuntu") {
+        Distro::Debian
+    } else if has("arch") {
+        Distro::Arch
+    } else {
+        Distro::Rpm
+    }
+}
+
+fn distro() -> Distro {
+    distro_from(&std::fs::read_to_string("/etc/os-release").unwrap_or_default())
+}
+
+/// What to install when a codec has no encoder. Package names checked on
+/// Rocky Linux 10.3 (EPEL 10, RPM Fusion for EL 10), Debian 13 and Arch
+/// (DECISIONS.md #20, #34).
 pub fn install_hint(codec: Codec) -> &'static str {
-    match codec {
-        Codec::H264 => "No H.264 encoder found. Phosphor React doesn't bundle one (patents). \
+    match (codec, distro()) {
+        (Codec::H264, Distro::Rpm) => "No H.264 encoder found. Phosphor React doesn't bundle one (patents). \
             On an NVIDIA, AMD or Intel GPU: sudo dnf install gstreamer1-plugins-bad-free \
             (plus the graphics driver). On the CPU, with RPM Fusion enabled: \
             sudo dnf install gstreamer1-plugins-ugly (x264).",
-        Codec::Av1 => "No AV1 encoder found. AV1 is royalty-free. On a GPU that can encode it: \
+        (Codec::H264, Distro::Debian) => "No H.264 encoder found. Phosphor React doesn't bundle one (patents). \
+            On a GPU: sudo apt install gstreamer1.0-plugins-bad (plus the graphics driver). \
+            On the CPU: sudo apt install gstreamer1.0-plugins-ugly (x264).",
+        (Codec::H264, Distro::Arch) => "No H.264 encoder found. Phosphor React doesn't bundle one (patents). \
+            On a GPU: sudo pacman -S gst-plugins-bad gst-plugin-va (plus the graphics driver). \
+            On the CPU: sudo pacman -S gst-plugins-ugly (x264).",
+        (Codec::Av1, Distro::Rpm) => "No AV1 encoder found. AV1 is royalty-free. On a GPU that can encode it: \
             sudo dnf install gstreamer1-plugins-bad-free (plus the graphics driver). \
             On the CPU, with EPEL enabled: sudo dnf install gstreamer1-svt-av1.",
+        (Codec::Av1, Distro::Debian) => "No AV1 encoder found. AV1 is royalty-free. \
+            On a GPU that can encode it, or on the CPU: sudo apt install gstreamer1.0-plugins-bad.",
+        (Codec::Av1, Distro::Arch) => "No AV1 encoder found. AV1 is royalty-free. \
+            On a GPU that can encode it, or on the CPU: sudo pacman -S gst-plugins-bad.",
     }
 }
 
 /// What to install when a codec can be recorded but not played back.
 pub fn playback_hint(codec: Codec) -> &'static str {
-    match codec {
-        Codec::H264 => "No H.264 decoder found. Recording still works; only the test take's \
+    match (codec, distro()) {
+        (Codec::H264, Distro::Rpm) => "No H.264 decoder found. Recording still works; only the test take's \
             picture can't be shown here. On a GPU: sudo dnf install gstreamer1-plugins-bad-free \
             (plus the graphics driver). On the CPU, with EPEL and RPM Fusion enabled: \
             sudo dnf install --allowerasing gstreamer1-plugin-libav ffmpeg-libs.",
-        Codec::Av1 => "No AV1 decoder found. Recording still works; only the test take's \
+        (Codec::Av1, Distro::Rpm) => "No AV1 decoder found. Recording still works; only the test take's \
             picture can't be shown here. On a GPU that can decode AV1: \
             sudo dnf install gstreamer1-plugins-bad-free (plus the graphics driver).",
+        (_, Distro::Debian) => "No decoder found. Recording still works; only the test take's picture \
+            can't be shown here. To fix it: sudo apt install gstreamer1.0-libav gstreamer1.0-plugins-bad.",
+        (_, Distro::Arch) => "No decoder found. Recording still works; only the test take's picture \
+            can't be shown here. To fix it: sudo pacman -S gst-libav gst-plugins-bad.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_names_follow_the_distribution() {
+        assert_eq!(distro_from("NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\""), Distro::Rpm);
+        assert_eq!(distro_from("ID=debian"), Distro::Debian);
+        assert_eq!(distro_from("ID=linuxmint\nID_LIKE=\"ubuntu debian\""), Distro::Debian);
+        assert_eq!(distro_from("ID=arch\nBUILD_ID=rolling"), Distro::Arch);
+        assert_eq!(distro_from(""), Distro::Rpm);
     }
 }

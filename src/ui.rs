@@ -29,6 +29,8 @@ use crate::APP_ID;
 static QUIT_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const TEST_SECONDS: u32 = 10;
+/// Stop by itself while there's still room to close the file.
+const DISK_STOP_BYTES: u64 = 300 * 1024 * 1024;
 const SNAPS: [f64; 6] = [1.25, 1.33, 1.5, 1.6, 1.8, 2.0];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -183,6 +185,18 @@ pub fn in_flatpak() -> bool {
     std::path::Path::new("/.flatpak-info").exists()
 }
 
+/// The Record button's icon and words. An icon, not a "●" character: stock
+/// Rocky fonts don't have one and would show an empty box.
+fn rec_face(b: &gtk::Button, icon: &str, label: &str) {
+    match b.child().and_downcast::<adw::ButtonContent>() {
+        Some(c) => {
+            c.set_icon_name(icon);
+            c.set_label(label);
+        }
+        None => b.set_child(Some(&adw::ButtonContent::builder().icon_name(icon).label(label).build())),
+    }
+}
+
 fn human_minutes(min: u64) -> String {
     if min >= 120 {
         format!("{} h", min / 60)
@@ -257,7 +271,8 @@ pub fn build(app: &adw::Application) {
     }
     let test_btn = gtk::Button::with_label("Test");
     test_btn.set_tooltip_text(Some("10-second test take, played straight back (Ctrl+T)"));
-    let record_btn = gtk::Button::with_label("● Record");
+    let record_btn = gtk::Button::new();
+    rec_face(&record_btn, "media-record-symbolic", "Record");
     record_btn.add_css_class("rec-button");
     record_btn.add_css_class("pill");
     record_btn.set_tooltip_text(Some("Start / stop recording (Ctrl+R)"));
@@ -563,6 +578,7 @@ pub fn build(app: &adw::Application) {
 impl App {
     fn toast(&self, msg: &str) {
         let t = adw::Toast::new(msg);
+        t.set_use_markup(false); // paths and errors can hold & and <
         t.set_timeout(6);
         self.ui.toasts.add_toast(t);
     }
@@ -847,7 +863,7 @@ impl App {
         rb.remove_css_class("recording");
         match phase {
             Phase::Idle => {
-                rb.set_label("● Record");
+                rec_face(rb, "media-record-symbolic", "Record");
                 rb.set_sensitive(true);
                 tb.set_label("Test");
                 tb.set_sensitive(true);
@@ -855,7 +871,7 @@ impl App {
                 self.ui.rec_pill.remove_css_class("live");
             }
             Phase::Recording { .. } => {
-                rb.set_label("■ Stop");
+                rec_face(rb, "media-playback-stop-symbolic", "Stop");
                 rb.add_css_class("recording");
                 rb.set_sensitive(true);
                 tb.set_sensitive(false);
@@ -868,7 +884,7 @@ impl App {
                 self.ui.rec_pill.add_css_class("live");
             }
             Phase::Finishing { test, .. } => {
-                rb.set_label(if test { "● Record" } else { "Saving…" });
+                if test { rec_face(rb, "media-record-symbolic", "Record") } else { rec_face(rb, "document-save-symbolic", "Saving…") }
                 rb.set_sensitive(false);
                 tb.set_sensitive(false);
                 self.ui.rec_pill.set_label("SAVING");
@@ -1435,8 +1451,11 @@ impl App {
                     self.post_process(path);
                 }
                 (Event::Eos, Phase::Finishing { path, test: true }) => {
-                    let clap = self.engine.borrow().clap_result();
-                    self.st.borrow_mut().clap_offer = Some(clap);
+                    // Nothing to compare without both a mic and a camera.
+                    let plan = self.plan(false);
+                    let clap = (plan.mic.is_some() && plan.camera_path.is_some())
+                        .then(|| self.engine.borrow().clap_result());
+                    self.st.borrow_mut().clap_offer = clap;
                     let r = self.engine.borrow_mut().play_file(&path);
                     self.events.borrow_mut().clear();
                     match r {
@@ -1526,6 +1545,11 @@ impl App {
     }
 
     fn offer_offset(self: &Rc<Self>, ms: i64) {
+        // Half a frame either way is as close as a clap can measure.
+        if (ms - self.st.borrow().cfg.av_offset_ms).abs() <= 17 {
+            self.toast("Clap sync: picture and sound already match.");
+            return;
+        }
         let body = if ms >= 0 {
             format!("The camera lags the mic by about {ms} ms. Delay the mic by {ms} ms so your lips match?")
         } else {
@@ -1589,6 +1613,7 @@ impl App {
             a.st.borrow_mut().last_clip = Some(master);
             let extra = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
             let t = adw::Toast::new(&format!("Saved {name}{extra}"));
+            t.set_use_markup(false);
             t.set_button_label(Some("Play"));
             t.set_action_name(Some("app.play-last"));
             t.set_timeout(10);
@@ -1719,7 +1744,7 @@ impl App {
             .map(|i| i.attribute_uint64("filesystem::free"))
     }
 
-    fn tick(&self) {
+    fn tick(self: &Rc<Self>) {
         // Every few seconds is plenty, and kinder to a network folder.
         let n = self.ticks.get();
         self.ticks.set(n + 1);
@@ -1735,11 +1760,11 @@ impl App {
         match &st.phase {
             Phase::Recording { started, .. } => {
                 let s = started.elapsed().as_secs();
-                self.ui.rec_pill.set_label(&format!("● REC {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60));
+                self.ui.rec_pill.set_label(&format!("REC {:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60));
                 // On the button too: mini mode hides the preview and its timer.
-                self.ui.record_btn.set_label(&format!("■ Stop {}:{:02}", s / 60, s % 60));
+                rec_face(&self.ui.record_btn, "media-playback-stop-symbolic", &format!("Stop {}:{:02}", s / 60, s % 60));
             }
-            Phase::Testing { .. } => self.ui.rec_pill.set_label("● TEST TAKE"),
+            Phase::Testing { .. } => self.ui.rec_pill.set_label("TEST TAKE"),
             _ => {}
         }
 
@@ -1817,6 +1842,7 @@ impl App {
         if now.saturating_sub(stats.last_clip_ms.load(Ordering::Relaxed)) < 3000 {
             bad.push("Clipping: turn the mic down".into());
         }
+        let full = matches!(st.phase, Phase::Recording { .. }) && free.is_some_and(|f| f < DISK_STOP_BYTES);
         if let Some(f) = free {
             if f < 2 * 1024 * 1024 * 1024 {
                 bad.push("Less than 2 GB free".into());
@@ -1828,13 +1854,13 @@ impl App {
         }
         if !bad.is_empty() {
             r.add_css_class("ready-bad");
-            r.set_label(&format!("● {}", bad.join(" · ")));
+            r.set_label(&bad.join(" · "));
         } else if !warn.is_empty() {
             r.add_css_class("ready-warn");
-            r.set_label(&format!("● {}", warn.join(" · ")));
+            r.set_label(&warn.join(" · "));
         } else {
             r.add_css_class("ready-ok");
-            r.set_label(if recording { "● All good" } else { "● Ready" });
+            r.set_label(if recording { "All good" } else { "Ready" });
         }
         let mini = !self.ui.preview_area.is_visible();
         let trouble = match bad.is_empty() {
@@ -1852,6 +1878,11 @@ impl App {
             }
         } else {
             self.ui.record_btn.remove_css_class("suggested-action");
+        }
+        drop(st);
+        if full {
+            self.toast("Recording stopped and saved: the disk is almost full.");
+            self.toggle_record();
         }
     }
 
@@ -1963,12 +1994,28 @@ impl App {
         let a = self.clone();
         let d = dialog.clone();
         let old_name = existing.as_ref().map(|l| l.name.clone());
+        // Lenses are told apart by name. Saving over another one would throw
+        // away its settings without a word, so Save waits for a free name.
+        let taken: Vec<String> =
+            self.st.borrow().cfg.lenses.iter().map(|l| l.name.clone()).filter(|n| Some(n) != old_name.as_ref()).collect();
+        let check = {
+            let (save, row) = (save.clone(), name.clone());
+            move || {
+                let n = row.text().trim().to_string();
+                let dup = taken.contains(&n);
+                save.set_sensitive(!n.is_empty() && !dup);
+                row.set_title(if dup { "Another lens already has this name" } else { "Name (e.g. Sirui 1.33× AF)" });
+                if dup {
+                    row.add_css_class("error");
+                } else {
+                    row.remove_css_class("error");
+                }
+            }
+        };
+        check();
+        name.connect_changed(move |_| check());
         save.connect_clicked(move |_| {
             let n = name.text().trim().to_string();
-            if n.is_empty() {
-                a.toast("Give the lens a name.");
-                return;
-            }
             let prof = LensProfile {
                 name: n.clone(),
                 squeeze: (scale.value() * 100.0).round() / 100.0,
@@ -1978,10 +2025,6 @@ impl App {
             {
                 let mut st = a.st.borrow_mut();
                 let key = old_name.clone().unwrap_or(n.clone());
-                if key != n {
-                    // Renamed onto another profile's name: replace that one.
-                    st.cfg.lenses.retain(|l| l.name != n);
-                }
                 if let Some(slot) = st.cfg.lenses.iter_mut().find(|l| l.name == key) {
                     *slot = prof.clone();
                 } else {

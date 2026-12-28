@@ -13,7 +13,7 @@
 %global app_id io.github.the_cate_tech.PhosphorReact
 
 Name:           phosphor-react
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Hop-on split-screen recorder for demo and reaction videos
 License:        GPL-3.0-or-later AND MIT AND Apache-2.0 AND Unicode-3.0
@@ -32,6 +32,8 @@ BuildRequires:  pkgconfig(gstreamer-video-1.0)
 BuildRequires:  desktop-file-utils
 Requires:       gtk4 >= 4.14
 Requires:       libadwaita >= 1.5
+# GTK 4 stops at start without libGLESv2.so.2, but doesn't ask for it.
+Requires:       libglvnd-gles
 Requires:       gstreamer1-plugins-base
 Requires:       gstreamer1-plugins-good
 Requires:       gstreamer1-plugins-bad-free
@@ -77,5 +79,11 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{app_id}.desktop
 %{_datadir}/icons/hicolor/*/apps/%{app_id}.*
 
 %changelog
+* Sun Dec 27 2026 Dennis Walter Godowsky <328848235+The-Cate-Tech@users.noreply.github.com> - 0.1.1-1
+- The picture keeps recording when the sound fails
+- The clipping warning watches the mic only, not music
+- A new lens can't silently replace another one with the same name
+- Recording stops by itself before the disk is full
+
 * Tue Dec 22 2026 Dennis Walter Godowsky <328848235+The-Cate-Tech@users.noreply.github.com> - 0.1.0-1
 - First release.

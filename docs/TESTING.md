@@ -40,13 +40,21 @@ runtime, and the window opens.
 Not possible in containers: real cameras, capture cards, NVENC, the real GNOME
 and KDE pickers (a stand-in portal was used), smoothness, Resolve.
 
+## The real window, driven by a script (2026-12-27, 0.1.1)
+
+`tests/desktop/session.sh python3 tests/desktop/scenarios.py ./target/release/phosphor-react`
+starts a small desktop with a sound server and presses React's buttons: record,
+close mid-recording, kill, second launch, test takes, damaged settings, missing
+camera, no sound server, sound server dying mid-take, disk filling up. It mounts
+a small disk, so run it as root in a throwaway container, never on a PC in use.
+30 of 30 checks pass on Rocky 10.3, Debian 13 and Arch.
+
 ## Manual, on Petra (Rocky 10, GNOME and KDE)
 
 ### Sources
 - [ ] Capture card appears in Camera; unplug → disappears, replug → returns
 - [ ] USB webcam appears and shows; mirror switch flips it live
 - [ ] Screen picker opens (GNOME and KDE); pick a monitor; pick a window
-- [ ] Second launch: Choose… restores the same screen without asking (if the desktop allows)
 - [ ] Show mouse pointer on/off works after re-picking
 
 ### Lenses (S5II over HDMI)
@@ -99,6 +107,8 @@ and KDE pickers (a stand-in portal was used), smoothness, Resolve.
 - [ ] "Choose…" twice in a row: the picker opens both times; only one sharing indicator
 - [ ] "Last one" after a restart: same screen, no picker (GNOME and KDE)
 - [ ] Switch layouts quickly right after pressing Record: picture keeps moving, file plays to the end
+- [ ] Turn the USB mic off or unplug it mid-recording: the picture carries on to the end of the file
+- [ ] Loud music on the desktop: no "turn the mic down" warning
 - [ ] The PC does not go to sleep during a long recording
 - [ ] Webcam: camera row shows 1080p at 30 fps, not 5
 - [ ] PCIe card: start React with the camera OFF, then switch it on: the picture appears within ~10 s by itself
