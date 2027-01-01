@@ -161,6 +161,10 @@ portal), Phosphor bus hooks, a GPU compositor for lighter CPU use. Details:
 - [CHANGELOG.md](CHANGELOG.md)
 - [TRADEMARKS.md](TRADEMARKS.md)
 
+## AI assistance
+
+Written with AI assistance (Claude, by Anthropic). Dennis Godowsky decides what it does and answers for it. Details: [AI-POLICY.md](AI-POLICY.md).
+
 ## Licence
 
 GPL-3.0-or-later. Copyright © 2026 Dennis Walter Godowsky. The name and icon
