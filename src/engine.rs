@@ -33,6 +33,12 @@ const LATE_NS: i64 = 400_000_000;
 /// Extra time the live mixers wait for late sources.
 const SLACK_NS: u64 = 120_000_000;
 
+/// One way of writing colours for the whole canvas, HD's. Left open, a small
+/// picture gets SD's and a large one HD's, the canvas follows whichever came
+/// last, and a layout switch changes the recording's colours mid-file (which
+/// a VP8 recording can't survive at all).
+const COLOURS: &str = "bt709";
+
 pub const PREVIEW_W: i32 = 960;
 pub const PREVIEW_H: i32 = 540;
 
@@ -72,6 +78,11 @@ pub struct Stats {
     pub video_ms: AtomicU64,
     /// Wall-clock ms of the last camera frame (0 = never).
     pub last_camera_ms: AtomicU64,
+    /// Wall-clock ms of the last picture from the shared screen (0 = never).
+    pub last_screen_ms: AtomicU64,
+    /// Pictures the desktop sent / pictures kept, since the pipeline started.
+    pub screen_in: AtomicU64,
+    pub screen_kept: AtomicU64,
     /// f64 bits, dBFS
     pub mic_peak: AtomicU64,
     pub desk_peak: AtomicU64,
@@ -85,6 +96,9 @@ impl Stats {
         self.dropped_frames.store(0, Ordering::Relaxed);
         self.video_ms.store(0, Ordering::Relaxed);
         self.last_camera_ms.store(0, Ordering::Relaxed);
+        self.last_screen_ms.store(0, Ordering::Relaxed);
+        self.screen_in.store(0, Ordering::Relaxed);
+        self.screen_kept.store(0, Ordering::Relaxed);
         self.mic_peak.store((-90.0f64).to_bits(), Ordering::Relaxed);
         self.desk_peak.store((-90.0f64).to_bits(), Ordering::Relaxed);
     }
@@ -114,6 +128,11 @@ fn fake_failure(tag: &str) -> Result<Option<gst::Element>, String> {
     let e = make("identity", Some(&format!("{tag}fail")))?;
     e.set_property("error-after", n);
     Ok(Some(e))
+}
+
+fn fake_failure_after(tag: &str) -> Option<i32> {
+    let v = std::env::var("PHOSPHOR_REACT_FAKE_FAIL").ok()?;
+    v.split(',').find_map(|x| x.strip_prefix(tag)?.strip_prefix(':')?.parse::<i32>().ok())
 }
 
 /// Does this camera give a picture right now? Opens it on its own for up to 3 s.
@@ -154,11 +173,26 @@ struct Geo {
     screen_frame: Option<(i32, i32)>,
     cam_pad: Option<gst::Pad>,
     scr_pad: Option<gst::Pad>,
+    /// Sets the size the screen is scaled to before it reaches the canvas.
+    scr_size: Option<gst::Element>,
+    scr_size_now: Option<(i32, i32)>,
+    /// Raw format of the canvas ("I420" or "NV12").
+    format: &'static str,
     crop: Option<gst::Element>,
     /// Crop currently set on videocrop.
     crop_now: Option<layout::Crop>,
     /// Camera box waiting for the re-cropped frames to reach the compositor.
     pending_cam_box: Option<layout::Rect>,
+}
+
+fn screen_caps(format: &str, w: i32, h: i32) -> gst::Caps {
+    gst::Caps::builder("video/x-raw")
+        .field("format", format)
+        .field("width", w.max(2))
+        .field("height", h.max(2))
+        .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+        .field("colorimetry", COLOURS)
+        .build()
 }
 
 fn place(pad: &gst::Pad, b: layout::Rect) {
@@ -213,7 +247,15 @@ impl Geo {
             match r.screen_area {
                 Some(area) => {
                     let (sw, sh) = self.screen_frame.unwrap_or((area.w, area.h));
-                    place(pad, layout::fit(sw, sh, area));
+                    let b = layout::fit(sw, sh, area);
+                    // Scale once, in the screen's own thread, straight to the
+                    // size and format the canvas wants. The canvas then only
+                    // places it (DECISIONS.md #36).
+                    if let Some(size) = self.scr_size.as_ref().filter(|_| self.scr_size_now != Some((b.w, b.h))) {
+                        size.set_property("caps", screen_caps(self.format, b.w, b.h));
+                        self.scr_size_now = Some((b.w, b.h));
+                    }
+                    place(pad, b);
                     pad.set_property("zorder", 2u32);
                     pad.set_property("alpha", 1.0f64);
                 }
@@ -324,6 +366,7 @@ pub struct Engine {
     clap_motion: Arc<Mutex<Vec<MotionPoint>>>,
     file_done: Arc<std::sync::atomic::AtomicBool>,
     preview_on: std::cell::Cell<bool>,
+    started: std::cell::Cell<Option<std::time::Instant>>,
     on_event: std::rc::Rc<dyn Fn(Event)>,
 }
 
@@ -386,6 +429,9 @@ impl Engine {
                 screen_frame: None,
                 cam_pad: None,
                 scr_pad: None,
+                scr_size: None,
+                scr_size_now: None,
+                format: "I420",
                 crop: None,
                 crop_now: None,
                 pending_cam_box: None,
@@ -398,6 +444,7 @@ impl Engine {
             clap_motion: Arc::new(Mutex::new(Vec::new())),
             file_done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             preview_on: std::cell::Cell::new(true),
+            started: std::cell::Cell::new(None),
             on_event,
         }
     }
@@ -405,12 +452,19 @@ impl Engine {
     pub fn shutdown(&mut self) {
         if let Some(p) = self.pipeline.take() {
             let _ = p.set_state(gst::State::Null);
+            let (got, used) = (self.stats.screen_in.load(Ordering::Relaxed), self.stats.screen_kept.load(Ordering::Relaxed));
+            if got > 0 && std::env::var_os("PHOSPHOR_REACT_STATS").is_some() {
+                eprintln!("phosphor-react: screen pictures received {got}, used {used}");
+            }
         }
         self._bus_watch = None;
+        self.started.set(None);
         self.preview = None;
         let mut g = self.geo.lock().unwrap();
         g.cam_pad = None;
         g.scr_pad = None;
+        g.scr_size = None;
+        g.scr_size_now = None;
         g.crop = None;
         g.crop_now = None;
         g.pending_cam_box = None;
@@ -646,13 +700,27 @@ impl Engine {
         }
         self.watch_bus(&pipeline);
         self.pipeline = Some(pipeline);
+        self.started.set(Some(std::time::Instant::now()));
         Ok(())
+    }
+
+    /// How long the capture pipeline has been running (zero when it isn't).
+    pub fn running_for(&self) -> std::time::Duration {
+        match (&self.pipeline, self.started.get()) {
+            (Some(_), Some(t)) if self.preview.is_some() => t.elapsed(),
+            _ => std::time::Duration::ZERO,
+        }
     }
 
     fn build(&mut self, p: &gst::Pipeline, mode: &Mode, plan: &Plan, screen: Option<&ScreenShare>) -> Result<(), Problem> {
         let fps = plan.fps;
+        // The canvas is made in the format the encoder takes, so nothing has to
+        // convert 1080p pictures between the two (DECISIONS.md #36).
+        let chosen = encoders::resolve(plan.codec, &plan.encoder);
+        let format = chosen.map_or("I420", |c| c.info.format);
+        self.geo.lock().unwrap().format = format;
         let raw_canvas = format!(
-            "video/x-raw,width={CANVAS_W},height={CANVAS_H},framerate={fps}/1,pixel-aspect-ratio=1/1"
+            "video/x-raw,format={format},width={CANVAS_W},height={CANVAS_H},framerate={fps}/1,pixel-aspect-ratio=1/1,colorimetry={COLOURS}"
         );
 
         // --- canvas: a live dark background keeps time even with no sources.
@@ -734,50 +802,40 @@ impl Engine {
         }
 
         // --- screen or window from the portal
-        if screen.is_none() && fake_sources() {
-            let src = make("videotestsrc", Some("screensrc"))?;
-            src.set_property("is-live", true);
-            src.set_property_from_str("pattern", "ball");
-            let c = caps(&format!("video/x-raw,width=2560,height=1440,framerate={fps}/1"));
-            let sconv = fake_failure("screen")?.map_or_else(|| make("videoconvert", Some("screenconv")), Ok)?;
-            let sq = leaky_queue(None, 3)?;
-            p.add_many([&src, &c, &sconv, &sq]).map_err(|e| e.to_string())?;
-            link(&[&src, &c, &sconv, &sq])?;
-            let pad = canvas_pad(&comp)?;
-            sq.static_pad("src").unwrap().link(&pad).map_err(|e| e.to_string())?;
-            let mut g = self.geo.lock().unwrap();
-            g.screen_frame = Some((2560, 1440));
-            g.scr_pad = Some(pad);
-        }
         if let Some(sc) = screen {
             let src = make("pipewiresrc", Some("screensrc"))?;
             src.set_property("fd", sc.fd());
             src.set_property("path", sc.node_id.to_string());
-            src.set_property("do-timestamp", true);
-            // Re-send the last frame when the screen is still, so a static
+            // A still screen sends nothing; repeat the last picture so a static
             // slide doesn't stall the stream.
-            set_if(&src, "keepalive-time", 1000i32);
-            let sconv = make("videoconvert", Some("screenconv"))?;
-            set_if(&sconv, "n-threads", 4u32);
-            let sq = leaky_queue(None, 3)?;
-            p.add_many([&src, &sconv, &sq]).map_err(|e| e.to_string())?;
-            link(&[&src, &sconv, &sq])?;
-            let pad = canvas_pad(&comp)?;
-            sq.static_pad("src").unwrap().link(&pad).map_err(|e| e.to_string())?;
-            let geo = self.geo.clone();
-            sconv.static_pad("src").unwrap().add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
-                if let Some(gst::PadProbeData::Event(ev)) = &info.data {
-                    if let gst::EventView::Caps(c) = ev.view() {
-                        if let Ok(vi) = gst_video::VideoInfo::from_caps(c.caps()) {
-                            let mut g = geo.lock().unwrap();
-                            g.screen_frame = Some((vi.width() as i32, vi.height() as i32));
-                            g.apply();
-                        }
-                    }
+            set_if(&src, "keepalive-time", 500i32);
+            // PipeWire 1.4's own time stamps can stick (every picture "at
+            // 42 ms"), and the canvas then shows the first picture for ever.
+            // Each picture gets the recording's time when it arrives.
+            src.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, |pad, info| {
+                let now = pad.parent_element().and_then(|e| e.current_running_time());
+                if let (Some(gst::PadProbeData::Buffer(b)), Some(now)) = (&mut info.data, now) {
+                    let b = b.make_mut();
+                    b.set_pts(now);
+                    b.set_dts(gst::ClockTime::NONE);
                 }
                 gst::PadProbeReturn::Ok
             });
-            self.geo.lock().unwrap().scr_pad = Some(pad);
+            p.add(&src).map_err(|e| e.to_string())?;
+            self.build_screen(p, &comp, &src, fps)?;
+        } else if fake_sources() {
+            // A 1440p desktop on a 60 Hz panel, through the same chain.
+            let src = gst::parse::bin_from_description_with_name(
+                "videotestsrc is-live=true pattern=ball ! video/x-raw,format=BGRx,width=2560,height=1440,framerate=60/1 ! identity name=screenfail",
+                true,
+                "screensrc",
+            )
+            .map_err(|e| e.to_string())?;
+            if let (Some(f), Some(n)) = (src.by_name("screenfail"), fake_failure_after("screen")) {
+                f.set_property("error-after", n);
+            }
+            p.add(&src).map_err(|e| e.to_string())?;
+            self.build_screen(p, &comp, src.upcast_ref(), fps)?;
         }
 
         // --- audio
@@ -799,7 +857,7 @@ impl Engine {
                     p.add(&sink).map_err(|e| e.to_string())?;
                     link(&[q, &sink])?;
                 }
-                self.encoder = encoders::pick(plan.codec, &plan.encoder);
+                self.encoder = encoders::resolve(plan.codec, &plan.encoder).map(|c| c.info);
             }
             Mode::Record(path) | Mode::Test(path) => {
                 let mux = make("matroskamux", Some("mux"))?;
@@ -958,6 +1016,86 @@ impl Engine {
         Ok(())
     }
 
+    /// From the shared screen or window (`src`, already in the pipeline) to the canvas.
+    ///
+    /// ```text
+    /// pipewiresrc ─ raw video ─ 1:1 pixels ─ at most `fps` ─ convert+scale ─ size ─ queue ─ canvas
+    /// ```
+    fn build_screen(&mut self, p: &gst::Pipeline, comp: &gst::Element, src: &gst::Element, fps: i32) -> Result<(), String> {
+        // Says "ordinary pictures, please". Without it the source is asked for
+        // nothing in particular, offers the desktop no format at all, and the
+        // desktop answers "target not found".
+        // (Asking the desktop itself for fewer pictures, with a max-framerate,
+        // made GNOME 49 send about two a second. The limit is ours, below.)
+        let wish = caps("video/x-raw");
+        // PipeWire can hand on a pixel shape of 0/0, which nothing after it can
+        // calculate with.
+        let square = make("capssetter", Some("screensquare"))?;
+        square.set_property("caps", "video/x-raw,pixel-aspect-ratio=1/1".parse::<gst::Caps>().map_err(|e| e.to_string())?);
+        // Every layout switch changes the size we scale to, and that asks
+        // everything before it to agree on a format again. Asked in the middle
+        // of a stream, PipeWire's source starts over with the desktop and, now
+        // and then, never gets another picture. It has agreed already, so the
+        // question stops here.
+        wish.static_pad("sink").unwrap().add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| match &info.data {
+            Some(gst::PadProbeData::Event(e)) if e.type_() == gst::EventType::Reconfigure => gst::PadProbeReturn::Drop,
+            _ => gst::PadProbeReturn::Ok,
+        });
+        let stats = self.stats.clone();
+        wish.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            stats.last_screen_ms.store(now_ms(), Ordering::Relaxed);
+            stats.screen_in.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+        // A 165 Hz laptop panel sends 165 full-size pictures a second. Keep
+        // only as many as the recording has, before any of them is converted.
+        let rate = make("videorate", Some("screenrate"))?;
+        rate.set_property("drop-only", true);
+        rate.set_property("max-rate", fps);
+        set_if(&rate, "skip-to-first", true);
+        let conv = match gst::ElementFactory::find("videoconvertscale") {
+            Some(_) => make("videoconvertscale", Some("screenconv"))?,
+            None => {
+                // Older GStreamer: two steps.
+                gst::parse::bin_from_description_with_name("videoconvert ! videoscale", true, "screenconv")
+                    .map_err(|e| e.to_string())?
+                    .upcast()
+            }
+        };
+        set_if(&conv, "n-threads", 4u32);
+        let size = make("capsfilter", Some("screensize"))?;
+        let sq = leaky_queue(Some("screenq"), 3)?;
+        p.add_many([&wish, &square, &rate, &conv, &size, &sq]).map_err(|e| e.to_string())?;
+        link(&[src, &wish, &square, &rate, &conv, &size, &sq])?;
+        let pad = canvas_pad(comp)?;
+        sq.static_pad("src").unwrap().link(&pad).map_err(|e| e.to_string())?;
+        let stats = self.stats.clone();
+        rate.static_pad("src").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            stats.screen_kept.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+        // Learn the shared picture's real size, then fit it into the layout.
+        // It changes when a shared window is resized.
+        let geo = self.geo.clone();
+        conv.static_pad("sink").unwrap().add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(ev)) = &info.data {
+                if let gst::EventView::Caps(c) = ev.view() {
+                    if let Ok(vi) = gst_video::VideoInfo::from_caps(c.caps()) {
+                        let mut g = geo.lock().unwrap();
+                        g.screen_frame = Some((vi.width() as i32, vi.height() as i32));
+                        g.apply();
+                    }
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+        let mut g = self.geo.lock().unwrap();
+        g.scr_pad = Some(pad);
+        g.scr_size = Some(size);
+        g.scr_size_now = None;
+        Ok(())
+    }
+
     /// Tiny greyscale copies of the camera for clap detection (test takes only).
     fn motion_branch(&self, p: &gst::Pipeline, tee: &gst::Element) -> Result<(), String> {
         let q = leaky_queue(None, 4)?;
@@ -1021,9 +1159,10 @@ impl Engine {
     }
 
     fn build_encoder(&mut self, p: &gst::Pipeline, vtee: &gst::Element, mux: &gst::Element, plan: &Plan) -> Result<(), String> {
-        let info = encoders::pick(plan.codec, &plan.encoder)
-            .ok_or_else(|| encoders::install_hint(plan.codec).to_string())?;
-        let kbps = plan.quality.kbps(plan.codec, plan.fps);
+        let info = encoders::resolve(plan.codec, &plan.encoder)
+            .ok_or("This PC has no video encoder at all. See Recording hardware in the menu.")?
+            .info;
+        let kbps = plan.quality.kbps(info.codec, plan.fps);
         let enc = encoders::make(&info, kbps, plan.fps)?;
         // Leaky: if the encoder can't keep up, frames are dropped (and
         // counted) rather than stalling the capture.
@@ -1035,9 +1174,16 @@ impl Engine {
         let conv = make("videoconvert", None)?;
         set_if(&conv, "n-threads", 4u32);
         let c = caps(&format!("video/x-raw,format={}", info.format));
-        let parse = make(plan.codec.parser(), None)?;
-        p.add_many([&q, &conv, &c, &enc, &parse]).map_err(|e| e.to_string())?;
-        link(&[vtee, &q, &conv, &c, &enc, &parse, mux])?;
+        p.add_many([&q, &conv, &c, &enc]).map_err(|e| e.to_string())?;
+        link(&[vtee, &q, &conv, &c, &enc])?;
+        match info.codec.parser() {
+            Some(f) => {
+                let parse = make(f, None)?;
+                p.add(&parse).map_err(|e| e.to_string())?;
+                link(&[&enc, &parse, mux])?;
+            }
+            None => link(&[&enc, mux])?,
+        }
         let stats = self.stats.clone();
         q.connect("overrun", false, move |_| {
             stats.dropped_frames.fetch_add(1, Ordering::Relaxed);

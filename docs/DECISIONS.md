@@ -315,3 +315,62 @@ measured, 0 frames in the 4 seconds after, against 120 on the system clock. The
 pipeline now always runs on the system clock (sound cards are kept in step with
 it), and a lost sound source also gets its end-of-stream, so the file writer
 doesn't wait for it.
+
+### 35. Record always records: VP8 when there is nothing else (2027-01-01)
+
+A fresh Rocky Linux 10 has no H.264 and no AV1 encoder: its Mesa has no video
+encoding, NVIDIA cards start on the basic driver, and x264 and SVT-AV1 come from
+RPM Fusion and EPEL. On such a PC 0.1.1 answered Record with package names. That
+is what "couldn't get screen recording working" turned out to mean.
+
+The codec under Output is now what you would like. When this PC can't record
+it, React uses the next one it can: H.264, then AV1, then VP8. VP8 is in
+`gstreamer1-plugins-good`, which React needs anyway, so there is always one. It
+says so once per run, names the real codec in the status bar and the file name,
+and leaves the setting alone, so H.264 comes back by itself once an encoder is
+there. MP4 and MOV can't hold VP8; those copies are skipped and the toast says so.
+
+VP8, not VP9: on the two-core test machine VP8 kept 30 pictures a second with
+one thread. libvpx's helper threads spin while they wait, which starves a small
+processor (two threads: 17 pictures a second), so threads are a quarter of the
+cores, at least one. Against it: bigger files, and editors that won't open VP8.
+That is why Recording hardware says how to get H.264.
+
+### 36. The screen is scaled once, and no oftener than the recording needs (2027-01-01)
+
+The canvas is made in the encoder's own format (I420 or NV12) and in BT.709, so
+no 1080p picture is converted between canvas and encoder. The shared screen is
+limited to the recording's frame rate first, then converted and scaled in one
+step, in its own thread, to the box the layout gives it. The canvas only places it.
+
+Left open, the canvas picked its format and colours from whatever arrived last:
+a layout switch could change the colours mid-file, and a VP8 file ends there.
+
+Asking the desktop itself for fewer pictures (a `max-framerate` in the format)
+was tried: GNOME 49 then sent about two a second. The limit stays on our side.
+
+Three workarounds for PipeWire 1.4, as in Phosphor Shot (its D22): each picture
+is stamped when it arrives; a pixel shape of 0/0 is replaced by 1/1; and the
+question "agree on a format again?" is stopped before it reaches PipeWire's
+source, which otherwise sometimes never sends another picture. The first element
+after the source says "raw video": with nothing asked for, the source offers the
+desktop no format and the desktop answers "target not found".
+
+### 37. React looks at the hardware and points the way; it installs nothing (2027-01-01)
+
+Recording hardware reads `/sys` for display controllers, their names from
+hwdata's list and their kernel drivers, and tries each installed encoder once at
+start with five small pictures (which may wake a sleeping graphics card for a
+second). From that it works out advice in plain data (`hardware::advise`), so a
+PC we don't own can be tested: the reported laptop is a unit test.
+
+It never installs, never asks for a password and never touches the network.
+An NVIDIA card without NVIDIA's driver gets a button to Phosphor Drivers, only on
+Rocky Linux 10, where that app can do it; elsewhere, words. Not installed: its
+page in Discover on KDE or GNOME Software elsewhere, and the `dnf` command where
+there is neither. H.264 on the processor gets the commands to copy; on Rocky
+they were run on a clean system. The software managers' rules this follows are
+in SOFTWARE-MANAGERS.md in The-Cate-Tech/phosphor-packages.
+
+AMD and Intel cards get no advice of their own: React can't make them encode on
+Rocky, and says only what it sees.

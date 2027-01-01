@@ -49,7 +49,53 @@ camera, no sound server, sound server dying mid-take, disk filling up. It mounts
 a small disk, so run it as root in a throwaway container, never on a PC in use.
 30 of 30 checks pass on Rocky 10.3, Debian 13 and Arch.
 
+## 0.1.2 (2027-01-01)
+
+All of it in containers on a two-core cloud machine. **No real PC, no real
+graphics card, no NVIDIA driver, no KDE.** The laptop from the report (Ryzen 7
+7000HS, RTX 4060) was imitated, not used.
+
+Ran, on Rocky Linux 10.3 (GStreamer 1.26.7, PipeWire 1.4.11, GNOME 49):
+
+- 25 unit tests, among them the reported laptop on a fresh Rocky (advice: NVIDIA
+  driver through Phosphor Drivers, then x264), the same laptop with the driver
+  working (no advice), a driver that doesn't answer, other systems, the Flatpak.
+- `--selftest` and `--engine-test`, normally and with every encoder but VP8
+  hidden (`PHOSPHOR_REACT_HIDE_ENCODERS`). The engine test's screen now sends 60
+  pictures a second through the real chain and checks that no more than 30 are used.
+- `tests/desktop`: 42 of 42 checks, 12 of them new.
+- A headless GNOME compositor with a real PipeWire screen share, 1920×1080 and
+  2560×1600 at 165 Hz, picked through a stand-in for the portal: preview, a
+  recording through 24 layout switches (VP8: 321 pictures in 10.8 s), ten takes
+  in a row, each with screen pictures. With a made-up `/sys` holding the
+  laptop's two cards: the bar and the Recording hardware window, looked at in a
+  screenshot.
+- The three x264 commands on a clean Rocky 10 (through an HTTPS-only proxy,
+  which needed RPM Fusion's address changed to https; a PC doesn't).
+
+Measured there, old against new, sharing a busy 2560×1600 screen, x264: preview
+96 % → 50 % of one core; recording 114 % → 90 %, with 145 → 362 pictures in 12 s.
+
+Not tested:
+
+- The buttons "Open", "Get it" and the copy buttons were not clicked; GNOME
+  Software and Discover were not started from React.
+- Phosphor Drivers being opened, and NVENC after it has set up a driver.
+- The real GNOME and KDE screen pickers; KDE in any form.
+- "No picture from the desktop": the four-second check was not made to fire.
+- The missing-portal window, beyond its unit tests.
+- Debian, Arch, RHEL, the Flatpak and the AppImage with this version.
+
 ## Manual, on Petra (Rocky 10, GNOME and KDE)
+
+### Recording hardware (0.1.2)
+- [ ] Menu → Recording hardware names Petra's graphics card and says it records H.264
+- [ ] No bar at the top on Petra (nothing to set up)
+- [ ] On a laptop with an NVIDIA card and no driver: the bar shows; "Show me" opens the window; "Get it" or "Open" reaches Phosphor Drivers, on GNOME and on KDE
+- [ ] On that laptop, before any driver: Record makes a VP8 file that plays
+- [ ] After Phosphor Drivers has set up the driver and a restart: the bar is gone and the status bar says NVENC
+- [ ] Copy buttons put the command on the clipboard
+- [ ] On a 120 Hz or faster screen: preview stays smooth, CPU in the status bar stays low
 
 ### Sources
 - [ ] Capture card appears in Camera; unplug → disappears, replug → returns

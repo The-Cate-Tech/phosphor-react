@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use crate::config::{Config, LensProfile};
 use crate::devices::{self, Camera, Mic};
 use crate::encoders::{self, Codec, Quality};
+use crate::hardware::{self, Fix};
 use crate::engine::{self, Engine, Event, Mode, Part, Plan, Problem};
 use crate::layout::{Coverage, Layout};
 use crate::portal::ScreenShare;
@@ -45,6 +46,8 @@ enum Phase {
 struct Ui {
     win: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
+    /// Says when this PC could record better, with a button to see how.
+    banner: adw::Banner,
     picture: gtk::Picture,
     rec_pill: gtk::Label,
     ready: gtk::Label,
@@ -140,6 +143,10 @@ pub struct App {
     closing: Cell<bool>,
     /// Files still being saved or converted.
     jobs: Cell<u32>,
+    /// Said once per run that the codec isn't the one asked for.
+    told_fallback: Cell<bool>,
+    /// The share the "no picture from the desktop" check has dealt with, and how far.
+    screen_check: Cell<(u64, u8)>,
     /// Counts takes and shares, so a late timer can't act on the next one.
     take: Cell<u64>,
     share: Cell<u64>,
@@ -363,7 +370,8 @@ pub fn build(app: &adw::Application) {
     g_aud.add(&offset_row);
 
     let g_out = adw::PreferencesGroup::builder().title("Output").build();
-    let (codec_row, _) = combo("Codec", &[Codec::H264.label(), Codec::Av1.label()]);
+    let codec_labels: Vec<&str> = Codec::ALL.iter().map(|c| c.label()).collect();
+    let (codec_row, _) = combo("Codec", &codec_labels);
     let (enc_row, enc_list) = combo("Encoder", &["Auto"]);
     let q_labels: Vec<&str> = Quality::ALL.iter().map(|q| q.label()).collect();
     let (quality_row, _) = combo("Quality", &q_labels);
@@ -431,6 +439,7 @@ pub fn build(app: &adw::Application) {
     let menu = gio::Menu::new();
     menu.append(Some("Play last clip"), Some("app.play-last"));
     menu.append(Some("Open recordings folder"), Some("app.open-folder"));
+    menu.append(Some("Recording hardware"), Some("app.hardware"));
     menu.append(Some("Diagnostics"), Some("app.diagnostics"));
     menu.append(Some("About Phosphor React"), Some("app.about"));
     let menu_btn = gtk::MenuButton::builder()
@@ -443,8 +452,12 @@ pub fn build(app: &adw::Application) {
         .build();
     header.pack_end(&menu_btn);
     header.pack_end(&mini_btn);
+    let banner = adw::Banner::new("");
+    banner.set_button_label(Some("Show me"));
+    banner.set_action_name(Some("app.hardware"));
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&header);
+    tv.add_top_bar(&banner);
     tv.set_content(Some(&body));
 
     let win = adw::ApplicationWindow::builder()
@@ -467,6 +480,7 @@ pub fn build(app: &adw::Application) {
         ui: Ui {
             win: win.clone(),
             toasts,
+            banner: banner.clone(),
             picture,
             rec_pill,
             ready,
@@ -526,6 +540,8 @@ pub fn build(app: &adw::Application) {
         picking: Cell::new(false),
         closing: Cell::new(false),
         jobs: Cell::new(0),
+        told_fallback: Cell::new(false),
+        screen_check: Cell::new((0, 0)),
         take: Cell::new(0),
         share: Cell::new(0),
         pick: Cell::new(0),
@@ -544,6 +560,14 @@ pub fn build(app: &adw::Application) {
     app_rc.start_timers();
     app_rc.watch_devices();
     app_rc.restart_preview();
+    app_rc.update_banner();
+    // Try each encoder once, off the UI thread: one that is listed but can't
+    // start (no driver behind it) must not be the one Record picks.
+    let a = app_rc.clone();
+    glib::spawn_future_local(async move {
+        let _ = gio::spawn_blocking(encoders::probe_all).await;
+        a.hardware_checked();
+    });
 
     let a = app_rc.clone();
     pick_btn.connect_clicked(move |_| a.pick_screen(false));
@@ -583,10 +607,49 @@ impl App {
         self.ui.toasts.add_toast(t);
     }
 
+    fn toast_with_button(&self, msg: &str, label: &str, action: &str) {
+        let t = adw::Toast::new(msg);
+        t.set_use_markup(false);
+        t.set_timeout(12);
+        t.set_button_label(Some(label));
+        t.set_action_name(Some(action));
+        self.ui.toasts.add_toast(t);
+    }
+
+    /// The encoder a take would use right now, and the codec that was wanted
+    /// when this PC can't record it.
+    fn chosen(&self) -> Option<encoders::Chosen> {
+        let st = self.st.borrow();
+        encoders::resolve(Codec::from_id(&st.cfg.codec), &st.cfg.encoder)
+    }
+
+    /// False when nothing here can encode at all. Says, once per run, when the
+    /// take will be in another codec than the one asked for.
+    fn encoder_ready(&self) -> bool {
+        match self.chosen() {
+            None => {
+                self.toast_with_button("This PC has no video encoder, so nothing can be recorded yet.", "What to do", "app.hardware");
+                false
+            }
+            Some(c) => {
+                if let Some(wanted) = c.instead_of {
+                    if !self.told_fallback.replace(true) {
+                        self.toast_with_button(
+                            &format!("This PC can't record {} yet, so this take is {}.", wanted.label(), c.info.codec.label()),
+                            "Why",
+                            "app.hardware",
+                        );
+                    }
+                }
+                true
+            }
+        }
+    }
+
     /// The test take recorded fine but there's nothing here to decode it.
     /// It plays sound only; say why, and where the fix is.
     fn toast_no_playback(&self) {
-        let codec = Codec::from_id(&self.st.borrow().cfg.codec);
+        let codec = self.chosen().map_or(Codec::H264, |c| c.info.codec);
         let t = adw::Toast::new(&format!(
             "The test recorded fine, but this PC can't show {} video. Playing sound only.",
             codec.label()
@@ -754,7 +817,8 @@ impl App {
         self.ui.cursor_row.set_active(c.show_cursor);
         self.ui.desk_row.set_active(c.desktop_audio);
         self.ui.offset_row.set_value(c.av_offset_ms as f64);
-        self.ui.codec_row.set_selected(if Codec::from_id(&c.codec) == Codec::Av1 { 1 } else { 0 });
+        let codec = Codec::from_id(&c.codec);
+        self.ui.codec_row.set_selected(Codec::ALL.iter().position(|x| *x == codec).unwrap_or(0) as u32);
         let q = Quality::ALL.iter().position(|q| *q == Quality::from_id(&c.quality)).unwrap_or(1);
         self.ui.quality_row.set_selected(q as u32);
         self.ui.fps_row.set_selected(if c.fps == 60 { 1 } else { 0 });
@@ -842,8 +906,15 @@ impl App {
         let was = self.updating.replace(true);
         let mut st = self.st.borrow_mut();
         let codec = Codec::from_id(&st.cfg.codec);
-        let encs = encoders::available(codec);
-        let mut items = vec!["Auto".to_string()];
+        let encs = encoders::usable(codec);
+        // With nothing for this codec, say what Auto turns into.
+        let auto = match encoders::resolve(codec, "auto") {
+            Some(c) if c.instead_of.is_some() => {
+                format!("Auto: {} ({} can't be recorded here yet)", c.info.codec.label(), codec.label())
+            }
+            _ => "Auto".to_string(),
+        };
+        let mut items = vec![auto];
         items.extend(encs.iter().map(|e| format!("{} · {} ({})", e.short, e.runs_on, e.element)));
         refill(&self.ui.enc_list, &items);
         let sel = encs.iter().position(|e| e.element == st.cfg.encoder).map(|i| i + 1).unwrap_or(0);
@@ -1045,7 +1116,7 @@ impl App {
             if a.updating.get() {
                 return;
             }
-            let c = if r.selected() == 1 { Codec::Av1 } else { Codec::H264 };
+            let c = Codec::ALL.get(r.selected() as usize).copied().unwrap_or(Codec::H264);
             {
                 let mut st = a.st.borrow_mut();
                 st.cfg.codec = c.id().into();
@@ -1177,6 +1248,8 @@ impl App {
         let a = self.clone();
         add("diagnostics", Box::new(move || a.show_diagnostics()));
         let a = self.clone();
+        add("hardware", Box::new(move || a.show_hardware()));
+        let a = self.clone();
         add("about", Box::new(move || a.show_about()));
         for (i, l) in Layout::ALL.iter().enumerate() {
             let a = self.clone();
@@ -1245,7 +1318,16 @@ impl App {
                         a.st.borrow_mut().cfg.screen_restore_token = None;
                         a.ui.last_screen_btn.set_visible(false);
                     }
-                    a.toast(&e);
+                    match crate::portal::explain(&e) {
+                        crate::portal::Why::Cancelled => a.toast("Screen picking was cancelled."),
+                        crate::portal::Why::Other(msg) => a.toast(&msg),
+                        crate::portal::Why::Missing(msg) => {
+                            a.ui.screen_row.set_subtitle("This desktop isn't offering screen sharing");
+                            let d = adw::AlertDialog::new(Some("Screen sharing isn't available"), Some(&msg));
+                            d.add_response("ok", "OK");
+                            d.present(Some(&a.ui.win));
+                        }
+                    }
                 }
             }
             a.update_buttons();
@@ -1276,9 +1358,10 @@ impl App {
     // ---------------- record / test ----------------
 
     fn file_name(&self) -> String {
+        let chosen = self.chosen();
         let st = self.st.borrow();
-        let codec = Codec::from_id(&st.cfg.codec);
-        let enc = encoders::pick(codec, &st.cfg.encoder).map(|e| e.short).unwrap_or("none");
+        let codec = chosen.map_or(Codec::from_id(&st.cfg.codec), |c| c.info.codec);
+        let enc = chosen.map(|c| c.info.short).unwrap_or("none");
         let q = Quality::from_id(&st.cfg.quality).label();
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
         format!("React_{stamp}_{}-{}_{}.mkv", codec.tag(), enc.replace(' ', ""), q)
@@ -1310,9 +1393,16 @@ impl App {
             return false;
         }
         encoders::mark_broken(bad.element);
-        match encoders::pick(codec, "auto") {
-            Some(n) if n.element != bad.element => {
-                self.toast(&format!("{} couldn't start here. Switched to {}; press Record again.", bad.short, n.short));
+        self.refresh_encoders();
+        self.update_banner();
+        match encoders::resolve(codec, "auto") {
+            Some(n) if n.info.element != bad.element => {
+                let to = if n.info.codec == bad.codec {
+                    n.info.short.to_string()
+                } else {
+                    format!("{} ({})", n.info.codec.label(), n.info.short)
+                };
+                self.toast(&format!("{} couldn't start here. Switched to {to}; press Record again.", bad.short));
                 true
             }
             _ => false,
@@ -1324,9 +1414,7 @@ impl App {
         let phase = self.st.borrow().phase.clone();
         match phase {
             Phase::Idle => {
-                let codec = Codec::from_id(&self.st.borrow().cfg.codec);
-                if encoders::pick(codec, "auto").is_none() {
-                    self.toast(encoders::install_hint(codec));
+                if !self.encoder_ready() {
                     return;
                 }
                 let dir = self.st.borrow().cfg.output_dir();
@@ -1360,9 +1448,7 @@ impl App {
         let phase = self.st.borrow().phase.clone();
         match phase {
             Phase::Idle => {
-                let codec = Codec::from_id(&self.st.borrow().cfg.codec);
-                if encoders::pick(codec, "auto").is_none() {
-                    self.toast(encoders::install_hint(codec));
+                if !self.encoder_ready() {
                     return;
                 }
                 let dir = glib::user_cache_dir().join("phosphor-react");
@@ -1573,10 +1659,15 @@ impl App {
 
     /// Optional lossless remuxes after a recording: MOV master, MP4 copy.
     fn post_process(self: &Rc<Self>, mkv: PathBuf) {
-        let (mov, mp4) = {
+        let (mut mov, mut mp4) = {
             let c = &self.st.borrow().cfg;
             (c.mov_master, c.also_mp4)
         };
+        // MP4 and MOV can't hold VP8: the MKV is the recording.
+        let vp8 = (mov || mp4) && self.chosen().is_some_and(|c| !c.info.codec.fits_mp4());
+        if vp8 {
+            (mov, mp4) = (false, false);
+        }
         let a = self.clone();
         self.jobs.set(self.jobs.get() + 1);
         if mov || mp4 {
@@ -1585,6 +1676,9 @@ impl App {
         glib::spawn_future_local(async move {
             let mut master = mkv.clone();
             let mut notes: Vec<String> = Vec::new();
+            if vp8 {
+                notes.push("kept as MKV: MP4 and MOV can't hold VP8".into());
+            }
             if mp4 {
                 let src = mkv.clone();
                 let out = mkv.with_extension("mp4");
@@ -1689,6 +1783,7 @@ impl App {
         glib::timeout_add_local(Duration::from_millis(1000), move || {
             a.tick();
             a.look_for_camera();
+            a.look_for_screen();
             glib::ControlFlow::Continue
         });
     }
@@ -1778,11 +1873,12 @@ impl App {
             g if g >= 0 => format!("{g}%"),
             _ => "–".into(),
         };
-        let codec = Codec::from_id(&st.cfg.codec);
-        let enc = encoders::pick(codec, &st.cfg.encoder);
+        let wanted = Codec::from_id(&st.cfg.codec);
+        let enc = encoders::resolve(wanted, &st.cfg.encoder).map(|c| c.info);
+        let codec = enc.map_or(wanted, |e| e.codec);
         let enc_label = enc
             .map(|e| format!("{} · {} ({})", codec.label(), e.short, e.runs_on))
-            .unwrap_or_else(|| format!("{} · no encoder", codec.label()));
+            .unwrap_or_else(|| "no encoder".to_string());
         let kbps = Quality::from_id(&st.cfg.quality).kbps(codec, st.cfg.fps) as u64;
         let tracks = if st.cfg.separate_tracks && st.cfg.desktop_audio && st.mic().is_some() { 2 } else { 1 };
         let bytes_per_min = (kbps + 2304 * tracks) * 1000 / 8 * 60;
@@ -1802,7 +1898,7 @@ impl App {
         let mut bad: Vec<String> = Vec::new();
         let mut warn: Vec<String> = Vec::new();
         if enc.is_none() {
-            bad.push(format!("No {} encoder (see Diagnostics)", codec.label()));
+            bad.push("No video encoder (see Recording hardware in the menu)".into());
         }
         let layout = Layout::from_id(&st.cfg.layout);
         for p in &st.lost {
@@ -2054,6 +2150,217 @@ impl App {
             d.close();
         });
         dialog.present(Some(&self.ui.win));
+    }
+
+    // ---------------- recording hardware ----------------
+
+    /// The start-up test of the encoders has finished.
+    fn hardware_checked(self: &Rc<Self>) {
+        self.refresh_encoders();
+        self.update_banner();
+        // Only if the test changed which encoder a take would use.
+        let now = self.chosen().map(|c| c.info.element);
+        if now != self.engine.borrow().encoder.map(|e| e.element) {
+            self.restart_preview();
+        }
+    }
+
+    /// Show the notice bar while there is advice the person hasn't waved off.
+    fn update_banner(&self) {
+        let off = self.st.borrow().cfg.hardware_hints_off.clone();
+        let first = hardware::advise(&hardware::Facts::gather()).into_iter().find(|a| !off.iter().any(|k| k == a.key));
+        match first {
+            Some(a) => {
+                self.ui.banner.set_title(&a.title);
+                self.ui.banner.set_revealed(true);
+            }
+            None => self.ui.banner.set_revealed(false),
+        }
+    }
+
+    /// Start a program and forget about it. False if it isn't installed.
+    fn launch(program: &str, args: &[&str]) -> bool {
+        hardware::on_path(program) && std::process::Command::new(program).args(args).spawn().is_ok()
+    }
+
+    /// Phosphor Drivers' page in the desktop's software app: Discover on KDE,
+    /// GNOME Software elsewhere, whichever is installed.
+    fn show_in_software(app_id: &str) -> bool {
+        let kde = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_uppercase().contains("KDE");
+        let discover = || Self::launch("plasma-discover", &["--application", &format!("appstream://{app_id}")]);
+        let gnome = || Self::launch("gnome-software", &[&format!("--details={app_id}")]);
+        if kde {
+            discover() || gnome()
+        } else {
+            gnome() || discover()
+        }
+    }
+
+    fn copy_row(self: &Rc<Self>, text: &str) -> adw::ActionRow {
+        let row = adw::ActionRow::builder().title(text).use_markup(false).title_selectable(true).build();
+        row.add_css_class("monospace");
+        let b = gtk::Button::from_icon_name("edit-copy-symbolic");
+        b.set_tooltip_text(Some("Copy"));
+        b.set_valign(gtk::Align::Center);
+        b.add_css_class("flat");
+        let (a, t) = (self.clone(), text.to_string());
+        b.connect_clicked(move |_| {
+            a.ui.win.clipboard().set_text(&t);
+            a.toast("Copied. Paste it into a terminal.");
+        });
+        row.add_suffix(&b);
+        row
+    }
+
+    /// What's in this PC, what a take uses now, and what would make it better.
+    /// Only looks: nothing here installs anything or asks for a password.
+    fn show_hardware(self: &Rc<Self>) {
+        let f = hardware::Facts::gather();
+        let advice = hardware::advise(&f);
+        let page = adw::PreferencesPage::new();
+        let dialog = adw::Dialog::builder().title("Recording hardware").content_width(600).content_height(640).build();
+
+        let g = adw::PreferencesGroup::builder().title("Graphics in this PC").build();
+        if f.gpus.is_empty() {
+            g.add(&adw::ActionRow::builder().title("No graphics card found").subtitle("This PC's hardware list couldn't be read.").build());
+        }
+        for gpu in &f.gpus {
+            g.add(&adw::ActionRow::builder().title(&gpu.name).subtitle(f.gpu_state(gpu)).use_markup(false).build());
+        }
+        page.add(&g);
+
+        let g = adw::PreferencesGroup::builder().title("A recording made now").build();
+        let row = match self.chosen() {
+            Some(c) => {
+                let on = if c.info.runs_on == "GPU" { "on the graphics card" } else { "on the processor" };
+                let sub = match c.instead_of {
+                    Some(w) => format!("You asked for {}, which this PC can't record yet.", w.label()),
+                    None => "As chosen under Output.".to_string(),
+                };
+                adw::ActionRow::builder().title(format!("{}, {on} ({})", c.info.codec.label(), c.info.short)).subtitle(sub).build()
+            }
+            None => adw::ActionRow::builder().title("Nothing: no video encoder works here").build(),
+        };
+        g.add(&row);
+        page.add(&g);
+
+        if advice.is_empty() {
+            page.add(&adw::PreferencesGroup::builder().title("Nothing to set up").description("This PC records with what it has.").build());
+        }
+        for a in &advice {
+            let g = adw::PreferencesGroup::builder().title(&a.title).description(&a.body).build();
+            match &a.fix {
+                Fix::OpenDrivers | Fix::GetDrivers => {
+                    let have = a.fix == Fix::OpenDrivers;
+                    let row = adw::ActionRow::builder()
+                        .title("Phosphor Drivers")
+                        .subtitle(if have { "Installed on this PC" } else { "Free, from the same place as this app" })
+                        .build();
+                    let b = gtk::Button::with_label(if have { "Open" } else { "Get it" });
+                    b.set_valign(gtk::Align::Center);
+                    b.add_css_class("suggested-action");
+                    let (app, d, grp) = (self.clone(), dialog.clone(), g.clone());
+                    b.connect_clicked(move |_| {
+                        if have {
+                            if Self::launch("phosphor-drivers", &[]) {
+                                d.close();
+                            } else {
+                                app.toast("Phosphor Drivers didn't start.");
+                            }
+                        } else if Self::show_in_software("io.github.the_cate_tech.PhosphorDrivers") {
+                            d.close();
+                        } else {
+                            // No software app here: the command does the same.
+                            grp.add(&app.copy_row("sudo dnf install phosphor-drivers"));
+                        }
+                    });
+                    row.add_suffix(&b);
+                    g.add(&row);
+                }
+                Fix::Commands(list) => {
+                    for c in list {
+                        g.add(&self.copy_row(c));
+                    }
+                }
+                Fix::Nothing => {}
+            }
+            page.add(&g);
+        }
+
+        if !advice.is_empty() {
+            let g = adw::PreferencesGroup::new();
+            let row = adw::ActionRow::builder()
+                .title("After setting something up")
+                .subtitle("Close Phosphor React and open it again; it looks at the PC when it starts.")
+                .build();
+            let off = gtk::Button::with_label("Don't remind me");
+            off.set_valign(gtk::Align::Center);
+            let (app, d) = (self.clone(), dialog.clone());
+            let keys: Vec<String> = advice.iter().map(|a| a.key.to_string()).collect();
+            off.connect_clicked(move |_| {
+                {
+                    let mut st = app.st.borrow_mut();
+                    for k in &keys {
+                        if !st.cfg.hardware_hints_off.contains(k) {
+                            st.cfg.hardware_hints_off.push(k.clone());
+                        }
+                    }
+                    st.cfg.save();
+                }
+                app.update_banner();
+                d.close();
+            });
+            row.add_suffix(&off);
+            g.add(&row);
+            page.add(&g);
+        }
+
+        let tv = adw::ToolbarView::new();
+        tv.add_top_bar(&adw::HeaderBar::new());
+        tv.set_content(Some(&page));
+        dialog.set_child(Some(&tv));
+        dialog.present(Some(&self.ui.win));
+    }
+
+    /// The desktop agreed to share, but is any picture arriving? Four seconds
+    /// after a start with none, start the preview over once; if that doesn't
+    /// help, say so instead of showing a black box with no explanation.
+    fn look_for_screen(self: &Rc<Self>) {
+        let share = self.share.get();
+        {
+            let st = self.st.borrow();
+            let eng = self.engine.borrow();
+            if st.screen.is_none()
+                || st.lost.contains(&Part::Screen)
+                || matches!(st.phase, Phase::PlayingTest { .. })
+                || eng.stats.last_screen_ms.load(Ordering::Relaxed) != 0
+                || eng.running_for() < Duration::from_secs(4)
+            {
+                return;
+            }
+        }
+        let step = match self.screen_check.get() {
+            (id, n) if id == share => n,
+            _ => 0,
+        };
+        let idle = self.st.borrow().phase == Phase::Idle;
+        match step {
+            0 if idle => {
+                self.screen_check.set((share, 1));
+                eprintln!("phosphor-react: no picture from the shared screen after 4 s; starting the preview again");
+                self.restart_preview();
+            }
+            0 | 1 => {
+                self.screen_check.set((share, 2));
+                self.ui.screen_row.set_subtitle("Shared, but no picture is arriving");
+                self.toast(if idle {
+                    "No picture from the desktop yet. If you shared a window, bring it back on screen; otherwise choose again."
+                } else {
+                    "The screen isn't coming through. Still recording everything else."
+                });
+            }
+            _ => {}
+        }
     }
 
     fn show_diagnostics(&self) {

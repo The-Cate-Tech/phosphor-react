@@ -10,10 +10,12 @@
 # The release profile strips the binary (Cargo.toml), so there is no
 # separate debuginfo to package.
 %global debug_package %{nil}
+# The package doesn't say which computer built it.
+%global _buildhost localhost
 %global app_id io.github.the_cate_tech.PhosphorReact
 
 Name:           phosphor-react
-Version:        0.1.1
+Version:        0.1.2
 Release:        1%{?dist}
 Summary:        Hop-on split-screen recorder for demo and reaction videos
 License:        GPL-3.0-or-later AND MIT AND Apache-2.0 AND Unicode-3.0
@@ -40,6 +42,9 @@ Requires:       gstreamer1-plugins-bad-free
 Requires:       pipewire-gstreamer
 Requires:       xdg-desktop-portal
 Recommends:     phosphor-mic
+# Sets up NVIDIA's driver; Recording hardware points to it. Only suggested:
+# it asks at login, and that is for the person to choose.
+Suggests:       phosphor-drivers
 # Codecs are the user's choice and never pulled in (docs/DECISIONS.md #6).
 Suggests:       gstreamer1-plugins-ugly
 Suggests:       gstreamer1-svt-av1
@@ -79,6 +84,11 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{app_id}.desktop
 %{_datadir}/icons/hicolor/*/apps/%{app_id}.*
 
 %changelog
+* Fri Jan 01 2027 Dennis Walter Godowsky <328848235+The-Cate-Tech@users.noreply.github.com> - 0.1.2-1
+- Record works on a PC with no H.264 or AV1 encoder (VP8)
+- Recording hardware: finds the graphics cards and says what would help
+- Screen capture made sturdier and much lighter on the processor
+
 * Sun Dec 27 2026 Dennis Walter Godowsky <328848235+The-Cate-Tech@users.noreply.github.com> - 0.1.1-1
 - The picture keeps recording when the sound fails
 - The clipping warning watches the mic only, not music

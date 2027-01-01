@@ -32,6 +32,11 @@
     <color type="primary" scheme_preference="dark">#17613c</color>
   </branding>
   <releases>
+    <release version="0.1.2" date="2027-01-01">
+      <description>
+        <p>Record now works on every PC: where there is no H.264 or AV1 encoder, as on a fresh Rocky Linux without a graphics driver, the take is saved as VP8. A new Recording hardware window shows the graphics cards, what a recording uses, and what would make it better, with a button to Phosphor Drivers for an NVIDIA card. Capturing the screen is sturdier and needs far less of the processor.</p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-27">
       <description>
         <p>Fixes: the picture keeps recording when the sound fails, loud music no longer triggers the microphone clipping warning, a new lens can't replace another one with the same name, and a recording stops by itself before the disk is full.</p>

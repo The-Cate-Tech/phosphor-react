@@ -101,3 +101,90 @@ pub async fn pick(restore_token: Option<String>, show_cursor: bool) -> Result<Sc
         session: Rc::new(session),
     })
 }
+
+/// Why picking a screen failed, in words a person can act on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Why {
+    Cancelled,
+    /// The desktop has no screen sharing service; the text says what to do.
+    Missing(String),
+    Other(String),
+}
+
+pub fn explain(err: &str) -> Why {
+    explain_for(
+        err,
+        &std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        &std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+        crate::encoders::distro(),
+    )
+}
+
+pub fn explain_for(err: &str, desktop: &str, session: &str, distro: crate::encoders::Distro) -> Why {
+    use crate::encoders::Distro;
+    let low = err.to_lowercase();
+    if low.contains("cancel") {
+        return Why::Cancelled;
+    }
+    let missing = ["serviceunknown", "namehasnoowner", "unknownmethod", "unknowninterface", "no such interface", "portal unavailable", "not found"]
+        .iter()
+        .any(|m| low.contains(m));
+    if !missing {
+        return Why::Other(format!("The desktop wouldn't share the screen: {err}"));
+    }
+    let desk = desktop.to_uppercase();
+    if desk.contains("KDE") && session == "x11" {
+        return Why::Missing(
+            "Plasma can only share the screen in a Wayland session. Log out, choose \u{201c}Plasma (Wayland)\u{201d} on the login screen, and try again."
+                .into(),
+        );
+    }
+    let part = if desk.contains("KDE") {
+        "xdg-desktop-portal-kde"
+    } else if desk.contains("GNOME") {
+        "xdg-desktop-portal-gnome"
+    } else {
+        "xdg-desktop-portal-gtk"
+    };
+    let install = match distro {
+        Distro::Rpm => format!("sudo dnf install xdg-desktop-portal {part}"),
+        Distro::Debian => format!("sudo apt install xdg-desktop-portal {part}"),
+        Distro::Arch => format!("sudo pacman -S xdg-desktop-portal {part}"),
+    };
+    let which = if desk.contains("KDE") || desk.contains("GNOME") {
+        String::new()
+    } else {
+        " (other desktops have their own part, such as xdg-desktop-portal-wlr or -hyprland)".to_string()
+    };
+    Why::Missing(format!(
+        "Phosphor React asks the desktop for the screen, and this desktop isn't answering. The part that does it is missing or not running{which}.\n\nIn a terminal:\n{install}\n\nThen log out and back in."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoders::Distro;
+
+    #[test]
+    fn a_missing_portal_says_what_to_install_for_this_desktop() {
+        let e = "Screen portal unavailable: org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable";
+        match explain_for(e, "KDE", "wayland", Distro::Rpm) {
+            Why::Missing(m) => assert!(m.contains("sudo dnf install xdg-desktop-portal xdg-desktop-portal-kde"), "{m}"),
+            w => panic!("{w:?}"),
+        }
+        match explain_for("org.freedesktop.DBus.Error.UnknownMethod: No such interface", "ubuntu:GNOME", "wayland", Distro::Debian) {
+            Why::Missing(m) => assert!(m.contains("sudo apt install xdg-desktop-portal xdg-desktop-portal-gnome"), "{m}"),
+            w => panic!("{w:?}"),
+        }
+        assert!(matches!(explain_for(e, "KDE", "x11", Distro::Rpm), Why::Missing(m) if m.contains("Wayland session")));
+        assert!(matches!(explain_for(e, "sway", "wayland", Distro::Arch), Why::Missing(m) if m.contains("-wlr")));
+    }
+
+    #[test]
+    fn cancelling_is_not_an_error_and_the_rest_is_passed_on() {
+        assert_eq!(explain_for("Screen picking was cancelled.", "GNOME", "wayland", Distro::Rpm), Why::Cancelled);
+        assert_eq!(explain_for("Portal request didn't succeed: Cancelled", "GNOME", "wayland", Distro::Rpm), Why::Cancelled);
+        assert!(matches!(explain_for("something odd", "GNOME", "wayland", Distro::Rpm), Why::Other(m) if m.contains("something odd")));
+    }
+}

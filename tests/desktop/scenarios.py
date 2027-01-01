@@ -101,7 +101,38 @@ def s_full():
     cfg(quality='high'); p=run(FAKE); act('record'); time.sleep(45); f=files(); d=probe(f[0]) if f else (0,[],'')
     st=os.statvfs(OUT); a=f and os.path.getsize(f[0]); time.sleep(4); ok('disk nearly full: stops by itself, file closed',m==0 and d[0]>1 and a==os.path.getsize(f[0]),(d,a,st.f_bavail*st.f_bsize//2**20))
     ok('disk nearly full: app alive',p.poll() is None); end(p); sp.run(['umount',str(OUT)])
-S=[s_record,s_nomic,s_close,s_kill,s_twice,s_tests,s_badcfg,s_unplugged,s_nosound,s_sounddies,s_full]
+def codec(f): return sp.run(['ffprobe','-v','error','-select_streams','v','-show_entries','stream=codec_name','-of','csv=p=0',f],capture_output=True,text=True).stdout.strip()
+ONLYVP8={**FAKE,'PHOSPHOR_REACT_HIDE_ENCODERS':'nvh264enc,nvcudah264enc,vah264enc,vaapih264enc,x264enc,openh264enc,nvav1enc,nvcudaav1enc,vaav1enc,svtav1enc,rav1enc,av1enc'}
+def laptop(nvidia='nouveau'):
+    """A made-up /sys: AMD built-in graphics and an RTX 4060, as in the report that led to 0.1.2."""
+    d=H/'sys/bus/pci/devices'; shutil.rmtree(H/'sys',ignore_errors=True)
+    for slot,vendor,dev,drv in [('0000:01:00.0','0x10de','0x28e0',nvidia),('0000:65:00.0','0x1002','0x1681','amdgpu')]:
+        (d/slot).mkdir(parents=True); (d/slot/'class').write_text('0x030000\n'); (d/slot/'vendor').write_text(vendor+'\n'); (d/slot/'device').write_text(dev+'\n')
+        if drv: os.symlink('../../../../bus/pci/drivers/'+drv,d/slot/'driver')
+    return {'PHOSPHOR_REACT_SYS':str(H/'sys')}
+def s_vp8():
+    reset(); cfg(also_mp4=True,mov_master=True); p=run(ONLYVP8); act('record'); time.sleep(6); act('record'); time.sleep(5)
+    f=files(); ok('no H.264 or AV1 encoder: Record still records',len(f)==1 and probe(f[0])[0]>3,f and probe(f[0]))
+    ok('...as VP8, with sound',bool(f) and codec(f[0])=='vp8' and 'audio' in probe(f[0])[1],f and codec(f[0]))
+    ok('...and no MP4 or MOV that could not hold it',files('mp4')==[] and files('mov')==[] and 'VP8' in (f[0] if f else ''),(files('mp4'),files('mov')))
+    ok('...the settings are not switched to VP8 behind your back','vp8' not in CFG.read_text()); ok('...app alive',p.poll() is None)
+    act('test'); time.sleep(5); act('test'); time.sleep(6); ok('...a test take plays back',p.poll() is None and 'panicked' not in log()); end(p)
+def s_brokenenc():
+    have=sp.run(['gst-inspect-1.0','x264enc'],capture_output=True).returncode==0
+    if not have: print('skip brokenenc: needs an H.264 encoder on this PC to pretend it is broken'); return
+    reset(); cfg(); p=run({**ONLYVP8,'PHOSPHOR_REACT_HIDE_ENCODERS':'svtav1enc,rav1enc,av1enc,nvh264enc,nvcudah264enc,vah264enc,vaapih264enc,openh264enc,nvav1enc,nvcudaav1enc,vaav1enc','PHOSPHOR_REACT_FAKE_BROKEN':'x264enc'})
+    time.sleep(6); act('record'); time.sleep(5); act('record'); time.sleep(4); f=files()
+    ok('an encoder that is installed but will not start is passed over',len(f)==1 and codec(f[0])=='vp8',f and codec(f[0])); end(p)
+def s_hardware():
+    env={**ONLYVP8,**laptop(),'PHOSPHOR_REACT_OS_RELEASE':str(H/'os')}; (H/'os').write_text('NAME="Rocky Linux"\nVERSION_ID="10.3"\nID="rocky"\nID_LIKE="rhel centos fedora"\n')
+    d=sp.run([BIN,'--diagnostics'],capture_output=True,text=True,env={**os.environ,**env}).stdout
+    ok('diagnostics name both graphics cards','GeForce RTX 4060' in d and 'Radeon 680M' in d and 'nouveau' in d,d[-600:])
+    ok('...and say what would help','could do the recording' in d and 'gstreamer1-plugins-ugly' in d)
+    reset(); cfg(); p=run(env); act('hardware'); time.sleep(3); ok('Recording hardware opens',p.poll() is None and 'CRITICAL' not in log() and 'panicked' not in log(),log()[-300:])
+    act('record'); time.sleep(4); act('record'); time.sleep(4); ok('...and recording goes on working behind it',len(files())==1); end(p)
+    d=sp.run([BIN,'--diagnostics'],capture_output=True,text=True,env={**os.environ,**FAKE,**laptop('nvidia')}).stdout
+    ok('a laptop whose NVIDIA driver is loaded is not sent to install it','could do the recording' not in d,d[-400:])
+S=[s_record,s_nomic,s_close,s_kill,s_twice,s_tests,s_badcfg,s_unplugged,s_nosound,s_sounddies,s_full,s_vp8,s_brokenenc,s_hardware]
 for s in S:
     if only and s.__name__[2:] not in only: continue
     print('--',s.__name__[2:],flush=True)

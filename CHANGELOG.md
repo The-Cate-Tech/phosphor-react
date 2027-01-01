@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.2 — 2027-01-01
+
+After a report from a laptop with AMD built-in graphics and an NVIDIA RTX 4060: screen recording couldn't be got to work.
+
+- **Record works on a PC that has no H.264 and no AV1 encoder.** A fresh Rocky Linux has neither until a graphics driver or an extra package brings one, and React answered Record with a line of package names that didn't fit in the message. Now the take is recorded as VP8, which every system has, and React says so once
+- **Recording hardware** (menu, and a bar at the top when there's something to do): the graphics cards in the PC and their drivers, what a recording made now would use, and what would make it better. For an NVIDIA card without NVIDIA's driver on Rocky 10, a button opens Phosphor Drivers, or shows it in Software or Discover when it isn't installed. For H.264 on the processor, the commands, each with a copy button. "Don't remind me" hides the bar. It only looks: nothing is installed by React and no password is asked for
+- **Each encoder is tried once at start.** One that is installed but can't start, such as NVIDIA's with a half-updated driver, is no longer the one Record picks
+- **Capturing the screen takes far less of the processor.** The canvas is made in the format the encoder takes, the screen is scaled once in its own thread, and no more pictures are taken from the desktop than the recording has (a 165 Hz laptop panel sends 165 a second). Measured on a two-core test machine sharing a 2560×1600 screen: the preview went from 96 % to 50 % of one core, and a recording that managed 12 pictures a second now has all 30
+- **Three faults of PipeWire 1.4 can't stop the screen any more**, found in Phosphor Shot: time stamps that stick, a pixel shape of 0/0, and a stream that never resumes after being asked to agree on a format again, which every layout switch did
+- If the desktop agrees to share but no picture arrives within four seconds, the preview starts over once by itself, and then says so
+- A desktop with no screen sharing service gets a window saying which package is missing for GNOME or KDE, and that Plasma needs a Wayland session; before, a line of D-Bus error text
+- A layout switch could change how colours are written in the middle of a file. The canvas is BT.709 throughout
+- Codec has a third choice, VP8. MP4 and MOV can't hold it, so a VP8 take stays an MKV and says why
+- Diagnostics lists the graphics cards and marks encoders that don't start
+- `tests/desktop`: three more situations (no encoder but VP8, an encoder that won't start, the reported laptop)
+
 ## 0.1.1 — 2026-12-27
 
 - **If the sound server or a mic died during a recording, the picture after that moment was lost.** React said it was still recording, but the file ended there. Now the picture goes on

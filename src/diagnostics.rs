@@ -18,7 +18,10 @@ const ELEMENTS: &[(&str, &str, bool)] = &[
     ("v4l2src", "cameras and capture cards", true),
     ("jpegdec", "MJPEG webcams and capture cards", true),
     ("decodebin", "cameras with unusual formats", false),
-    ("pipewiresrc", "screen capture (gstreamer1-plugin-pipewire / pipewire-gstreamer)", true),
+    ("pipewiresrc", "screen capture (pipewire-gstreamer)", true),
+    ("videorate", "screen capture: no more pictures than the recording needs", true),
+    ("capssetter", "screen capture", true),
+    ("vp8enc", "recording on a PC with no other encoder", false),
     ("pulsesrc", "mic and desktop audio via pipewire-pulse", false),
     ("level", "audio meters", true),
     ("audiomixer", "mixing voice + desktop", true),
@@ -44,14 +47,15 @@ pub fn report() -> String {
         let mark = if ok { "ok     " } else if *req { "MISSING" } else { "absent " };
         s.push_str(&format!("  {mark} {el:<14} {what}\n"));
     }
-    for codec in [Codec::H264, Codec::Av1] {
+    for codec in Codec::ALL {
         s.push_str(&format!("\n{} encoders (in Auto order)\n", codec.label()));
         let list = encoders::available(codec);
         if list.is_empty() {
             s.push_str(&format!("  none. {}\n", encoders::install_hint(codec)));
         }
         for e in list {
-            s.push_str(&format!("  {} · {} ({})\n", e.short, e.runs_on, e.element));
+            let state = if encoders::is_broken(e.element) { "  DOESN'T START HERE" } else { "" };
+            s.push_str(&format!("  {} · {} ({}){state}\n", e.short, e.runs_on, e.element));
         }
         let play = encoders::decoders(codec);
         s.push_str(&format!("{} playback (test takes)\n", codec.label()));
@@ -61,17 +65,37 @@ pub fn report() -> String {
             s.push_str(&format!("  {}\n", play.join(", ")));
         }
     }
-    s.push_str(
-        "\nNotes\n  NVENC needs the NVIDIA driver and gstreamer1-plugins-bad-free (Rocky's own).\n  \
-         Nothing is bundled or downloaded by this app.\n",
-    );
+    let f = crate::hardware::Facts::gather();
+    s.push_str("\nGraphics\n");
+    if f.gpus.is_empty() {
+        s.push_str("  none found\n");
+    }
+    for g in &f.gpus {
+        s.push_str(&format!("  {} [{:04x}:{:04x}]: {}\n", g.name, g.vendor, g.device, f.gpu_state(g)));
+    }
+    s.push_str(&match encoders::resolve(Codec::H264, "auto") {
+        Some(c) => format!("\nA recording made now (codec H.264, encoder Auto)\n  {} with {} ({})\n", c.info.codec.label(), c.info.short, c.info.element),
+        None => "\nA recording made now\n  not possible: no video encoder works here\n".to_string(),
+    });
+    let advice = crate::hardware::advise(&f);
+    if !advice.is_empty() {
+        s.push_str("\nWhat would make it better (Recording hardware in the menu)\n");
+    }
+    for a in advice {
+        s.push_str(&format!("  {}\n", a.title));
+        if let crate::hardware::Fix::Commands(c) = a.fix {
+            for line in c {
+                s.push_str(&format!("    {line}\n"));
+            }
+        }
+    }
+    s.push_str("\nNotes\n  Nothing is bundled or downloaded by this app.\n");
     s
 }
 
 /// Offline self-test: layout maths, then a short synthetic recording with the
 /// first encoder found, then the MP4 remux. Exit code 0 = pass.
 pub fn selftest() -> i32 {
-    println!("{}", report());
     let mut failures = 0;
     for (el, _, req) in ELEMENTS {
         if *req && gst::ElementFactory::find(el).is_none() {
@@ -88,7 +112,14 @@ pub fn selftest() -> i32 {
     }
     let dir = std::env::temp_dir().join(format!("phosphor-react-selftest-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
-    for codec in [Codec::H264, Codec::Av1] {
+    // Test each encoder first, as the app does when it starts.
+    encoders::probe_all();
+    println!("{}", report());
+    if encoders::resolve(Codec::H264, "auto").is_none() {
+        println!("FAIL no video encoder works here, not even VP8");
+        failures += 1;
+    }
+    for codec in Codec::ALL {
         let Some(info) = encoders::pick(codec, "auto") else {
             println!("skip {}: no encoder", codec.label());
             continue;
@@ -102,7 +133,7 @@ pub fn selftest() -> i32 {
                 continue;
             }
         }
-        if gst::ElementFactory::find("mp4mux").is_some() && gst::ElementFactory::find("opusenc").is_some() {
+        if codec.fits_mp4() && gst::ElementFactory::find("mp4mux").is_some() && gst::ElementFactory::find("opusenc").is_some() {
             match crate::remux::run(&mkv, &mkv.with_extension("mp4"), crate::remux::Target::Mp4Opus) {
                 Ok(()) => println!("ok   {} MP4 remux", codec.label()),
                 Err(e) => {
@@ -132,7 +163,7 @@ fn synthetic(info: &encoders::EncoderInfo, out: &Path) -> Result<(), String> {
         .build()
         .unwrap();
     let enc = encoders::make(info, 6000, 30)?;
-    let parse = mk(info.codec.parser())?;
+    let parse = mk(info.codec.parser().unwrap_or("identity"))?;
     let asrc = mk("audiotestsrc")?;
     asrc.set_property("num-buffers", 94i32); // ~2 s at 1024 samples
     let aconv = mk("audioconvert")?;
@@ -182,7 +213,8 @@ pub fn engine_test() -> i32 {
     let events: Rc<RefCell<VecDeque<Event>>> = Rc::new(RefCell::new(VecDeque::new()));
     let ev = events.clone();
     let mut eng = Engine::new(Rc::new(move |e| ev.borrow_mut().push_back(e)));
-    let codec = if encoders::pick(Codec::H264, "auto").is_some() { Codec::H264 } else { Codec::Av1 };
+    // Whatever this PC can record: H.264, else AV1, else VP8.
+    let codec = encoders::resolve(Codec::H264, "auto").map_or(Codec::H264, |c| c.info.codec);
     let plan = Plan {
         camera_path: Some("/dev/video-fake".into()),
         camera_mode: None,
@@ -266,7 +298,17 @@ pub fn engine_test() -> i32 {
     let frames = eng.stats.encoded_frames.load(std::sync::atomic::Ordering::Relaxed);
     let dropped = eng.stats.dropped_frames.load(std::sync::atomic::Ordering::Relaxed);
     let video = eng.stats.video_ms.load(std::sync::atomic::Ordering::Relaxed) as i64;
+    let got = eng.stats.screen_in.load(std::sync::atomic::Ordering::Relaxed) as i64;
+    let used = eng.stats.screen_kept.load(std::sync::atomic::Ordering::Relaxed) as i64;
     eng.shutdown();
+    // The test screen sends 60 pictures a second; the recording has 30.
+    let most = real * plan.fps as i64 / 1000 + plan.fps as i64;
+    if used > 30 && used <= most && got > used {
+        println!("ok   screen: {got} pictures arrived, {used} used (at most {} a second)", plan.fps);
+    } else {
+        println!("FAIL screen: {got} pictures arrived, {used} used, expected up to {most}");
+        fails += 1;
+    }
     // However slow the machine, the picture must cover the whole take.
     if (real - video).abs() < 1500 {
         println!("ok   picture keeps up with the clock ({video} of {real} ms)");
@@ -281,7 +323,10 @@ pub fn engine_test() -> i32 {
         println!("FAIL recording too small ({size} bytes, {frames} frames)");
         fails += 1;
     }
-    for (t, ext) in [(crate::remux::Target::Mp4Opus, "mp4"), (crate::remux::Target::MovPcm, "mov")] {
+    if !codec.fits_mp4() {
+        println!("skip mp4 and mov remux: they can't hold {}", codec.label());
+    }
+    for (t, ext) in [(crate::remux::Target::Mp4Opus, "mp4"), (crate::remux::Target::MovPcm, "mov")].into_iter().filter(|_| codec.fits_mp4()) {
         match crate::remux::run(&mkv, &mkv.with_extension(ext), t) {
             Ok(()) => println!("ok   {ext} remux"),
             Err(e) => {

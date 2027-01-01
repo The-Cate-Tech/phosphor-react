@@ -55,7 +55,8 @@ pub struct Config {
     pub desktop_audio: bool,
     /// Positive: delay the mic. Negative: delay the camera.
     pub av_offset_ms: i64,
-    /// "h264" or "av1"
+    /// "h264", "av1" or "vp8": the codec wanted. A PC that can't record it
+    /// uses the next one it can.
     pub codec: String,
     /// "auto" or a GStreamer element name
     pub encoder: String,
@@ -67,6 +68,8 @@ pub struct Config {
     /// Remux the master to .mov (for a Resolve that won't take .mkv).
     pub mov_master: bool,
     pub output_dir: Option<PathBuf>,
+    /// Advice from Recording hardware the person asked not to be reminded of.
+    pub hardware_hints_off: Vec<String>,
 }
 
 impl Default for Config {
@@ -91,6 +94,7 @@ impl Default for Config {
             also_mp4: false,
             mov_master: false,
             output_dir: None,
+            hardware_hints_off: Vec::new(),
         }
     }
 }

@@ -37,6 +37,10 @@ zero telemetry, no accounts, no network code.
   and React measures the camera's lag and offers to fix the A/V offset.
 - **Ready light:** camera signal, mic, clipping, encoder and disk space checked
   before you record, in plain words.
+- **Records on any PC.** Where there is no H.264 or AV1 encoder, as on a fresh
+  Rocky Linux without a graphics driver, the take is VP8. **Recording hardware**
+  in the menu shows your graphics cards and what would make it better, with a
+  button to Phosphor Drivers for an NVIDIA card.
 - **H.264 or AV1** using the encoders already on your system (NVENC, VA-API,
   x264, OpenH264, SVT-AV1…). The status bar shows the real encoder, encode
   fps, dropped frames, CPU and GPU load, so you can compare them.
@@ -99,6 +103,7 @@ cd phosphor-react-<version>
 
 ### Encoders and decoders (your choice, never bundled)
 
+Open **Recording hardware** (menu) for what this PC can use and what would help.
 Run **Diagnostics** (menu) or `phosphor-react --diagnostics` to see what you
 have. Phosphor React doesn't ship or download codecs (see
 [LICENSING.md](LICENSING.md)). Common choices on EL10:
@@ -108,6 +113,7 @@ have. Phosphor React doesn't ship or download codecs (see
 | H.264 or AV1 on the GPU: NVIDIA (NVENC) or AMD/Intel (VA-API) | `gstreamer1-plugins-bad-free` (Rocky's own), plus the graphics driver |
 | H.264 on the CPU | RPM Fusion: `gstreamer1-plugins-ugly` (x264) |
 | AV1 on the CPU | EPEL: `gstreamer1-svt-av1` |
+| VP8 on the CPU, when there is nothing else | `gstreamer1-plugins-good`, which React already needs |
 | To see test takes played back without a GPU decoder | EPEL and RPM Fusion: `gstreamer1-plugin-libav ffmpeg-libs` (add `--allowerasing`) |
 
 Recording needs an *encoder*; watching the test take needs a *decoder*. Without

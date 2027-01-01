@@ -3,12 +3,13 @@
 Nothing here is promised by date. Items move into a release only once they
 work on Rocky 10 and are in [TESTING.md](TESTING.md).
 
-## Before 0.1.0 is released
+## Still open since 0.1.0
 
+- A KDE session: nothing in React has run under Plasma yet.
+- A laptop with two graphics cards, before and after Phosphor Drivers has set
+  up NVIDIA's driver (the report behind 0.1.2 came from one).
 - Run the full [manual checklist](TESTING.md) on real hardware and record the
   results.
-- Publish 0.1.0 through the suite's release script (Petra builds, tests and
-  uploads; GitHub's workflow only makes the draft).
 
 ## After 0.1.0
 

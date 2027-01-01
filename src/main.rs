@@ -14,6 +14,7 @@ mod devices;
 mod diagnostics;
 mod encoders;
 mod engine;
+mod hardware;
 mod layout;
 mod memory;
 mod portal;
