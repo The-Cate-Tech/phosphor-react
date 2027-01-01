@@ -86,6 +86,11 @@ Not tested:
 - The missing-portal window, beyond its unit tests.
 - Debian, Arch, RHEL, the Flatpak and the AppImage with this version.
 
+Privacy check, 2027-01-01, before and after the push: the text of every change
+since 0.1.1, the commit messages and the RPM's build host field, searched for
+names of people, home folder paths, private network addresses, personal email
+and keys. Nothing found. No picture was added.
+
 ## Manual, on Petra (Rocky 10, GNOME and KDE)
 
 ### Recording hardware (0.1.2)
