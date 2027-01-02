@@ -101,7 +101,7 @@ browsers. Video is never re-encoded.
 *Why:* DaVinci Resolve on Linux can't decode AAC, and AAC encoders also have to
 be fetched on EL10. PCM costs about 1 GB an hour, and nothing gets encoded
 twice. YouTube takes MKV directly.
-*Open:* confirm on Petra that Resolve Studio imports the MKV (and AV1 in it).
+*Open:* confirm on a real PC that Resolve Studio imports the MKV (and AV1 in it).
 If not, turn on MOV master.
 
 ### 11. Audio comes from Phosphor Mic

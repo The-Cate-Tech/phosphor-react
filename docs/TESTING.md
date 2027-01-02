@@ -91,11 +91,19 @@ since 0.1.1, the commit messages and the RPM's build host field, searched for
 names of people, home folder paths, private network addresses, personal email
 and keys. Nothing found. No picture was added.
 
-## Manual, on Petra (Rocky 10, GNOME and KDE)
+After the release, 2027-01-02: 0.1.2 was installed from the live Phosphor
+repository on a clean Rocky Linux 10 (a container): signed, build host field
+`localhost`, self-test passed. The same day four lines in these documents that
+named the test computer were reworded; two of them had gone in with 0.1.2, and
+the check above had not looked for them. `tests/no_local_names.rs` now looks at
+every file for prompts, home folders and private addresses. It can't know a
+computer's name, so that part stays a check by hand.
+
+## Manual, on a real PC (Rocky 10, GNOME and KDE)
 
 ### Recording hardware (0.1.2)
-- [ ] Menu → Recording hardware names Petra's graphics card and says it records H.264
-- [ ] No bar at the top on Petra (nothing to set up)
+- [ ] Menu → Recording hardware names the PC's graphics card and, with a working driver, says what it records
+- [ ] No bar at the top on a PC that has an H.264 encoder (nothing to set up)
 - [ ] On a laptop with an NVIDIA card and no driver: the bar shows; "Show me" opens the window; "Get it" or "Open" reaches Phosphor Drivers, on GNOME and on KDE
 - [ ] On that laptop, before any driver: Record makes a VP8 file that plays
 - [ ] After Phosphor Drivers has set up the driver and a restart: the bar is gone and the status bar says NVENC

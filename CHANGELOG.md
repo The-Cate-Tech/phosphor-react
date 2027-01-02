@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The documents no longer name the computer the hands-on tests are made on
+- A test fails if a file ever holds a terminal prompt, a home folder, a tailnet name or a private network address (`tests/no_local_names.rs`)
+
 ## 0.1.2 — 2027-01-01
 
 After a report from a laptop with AMD built-in graphics and an NVIDIA RTX 4060: screen recording couldn't be got to work.
